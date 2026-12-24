@@ -382,4 +382,127 @@ function M.open_context(item, opts)
   return win, buf
 end
 
+function M.open_new_session(space_id, opts)
+  opts = opts or {}
+  local sp = (space_id and store.get_space(space_id)) or store.get_active_space()
+  M.close()
+
+  local function start_in_space(provider)
+    if sp and store.state.active_space_id ~= sp.id then
+      actions.select_space(sp.id)
+    end
+    actions.start_provider(provider)
+  end
+
+  local title = sp and (" New session (" .. util.truncate_display(sp.name, 20) .. ") ") or " New session "
+  local entries = {
+    { key = "c", label = "Start Codex", fn = function() start_in_space("codex") end },
+    { key = "p", label = "Start Copilot", fn = function() start_in_space("copilot") end },
+    { key = "a", label = "Start agy", fn = function() start_in_space("agy") end },
+    { key = "t", label = "Start Shell", fn = function() start_in_space("shell") end },
+  }
+  if opts.include_new_space or not sp then
+    table.insert(entries, { sep = true })
+    table.insert(entries, { key = "N", label = "New space", fn = function() actions.new_space() end })
+  end
+
+  local lines = {}
+  local row_actions = {}
+  local bindings = {}
+  local max_w = math.max(24, vim.fn.strdisplaywidth(title) + 2)
+  local first_action_row = 1
+  for _, e in ipairs(entries) do
+    if e.sep then
+      table.insert(lines, "")
+    else
+      local line = string.format(" [%s] %s", e.key, e.label)
+      table.insert(lines, line)
+      row_actions[#lines] = e.fn
+      bindings[e.key] = e.fn
+      local w = vim.fn.strdisplaywidth(line) + 2
+      if w > max_w then
+        max_w = w
+      end
+    end
+  end
+
+  local buf = vim.api.nvim_create_buf(false, true)
+  vim.bo[buf].buftype = "nofile"
+  vim.bo[buf].bufhidden = "wipe"
+  vim.bo[buf].swapfile = false
+  vim.bo[buf].filetype = "womni_menu"
+  vim.api.nvim_buf_set_lines(buf, 0, -1, false, lines)
+  vim.bo[buf].modifiable = false
+
+  local width = math.min(max_w, math.max(24, vim.o.columns - 4))
+  local height = math.min(#lines, math.max(2, vim.o.lines - 4))
+  local anchor_row = (opts.screenrow and opts.screenrow > 0) and opts.screenrow or math.floor((vim.o.lines - height) / 2)
+  local anchor_col = (opts.screencol and opts.screencol > 0) and opts.screencol or math.floor((vim.o.columns - width) / 2)
+  local row = math.max(0, math.min(anchor_row, math.max(0, vim.o.lines - height - 2)))
+  local col = math.max(0, math.min(anchor_col, math.max(0, vim.o.columns - width - 2)))
+
+  local win = vim.api.nvim_open_win(buf, true, {
+    relative = "editor",
+    width = width,
+    height = height,
+    row = row,
+    col = col,
+    style = "minimal",
+    border = "rounded",
+    title = title,
+    title_pos = "left",
+  })
+  vim.wo[win].cursorline = true
+  pcall(vim.api.nvim_win_set_cursor, win, { first_action_row, 0 })
+
+  current_win = win
+  current_buf = buf
+
+  local function run_fn(fn)
+    if not fn then
+      return
+    end
+    M.close()
+    fn()
+  end
+
+  for key, fn in pairs(bindings) do
+    vim.keymap.set("n", key, function()
+      run_fn(fn)
+    end, { buffer = buf, silent = true, nowait = true })
+  end
+
+  vim.keymap.set("n", "<CR>", function()
+    if not current_win or not vim.api.nvim_win_is_valid(current_win) then
+      return
+    end
+    local r = vim.api.nvim_win_get_cursor(current_win)[1]
+    run_fn(row_actions[r])
+  end, { buffer = buf, silent = true, nowait = true })
+
+  vim.keymap.set("n", "<LeftMouse>", function()
+    local pos = vim.fn.getmousepos()
+    if pos and pos.winid == win and pos.line and row_actions[pos.line] then
+      vim.schedule(function()
+        run_fn(row_actions[pos.line])
+      end)
+      return ""
+    end
+    return "<LeftMouse>"
+  end, { buffer = buf, expr = true, silent = true, nowait = true })
+
+  vim.keymap.set("n", "<Esc>", function() M.close() end, { buffer = buf, silent = true, nowait = true })
+  vim.keymap.set("n", "q", function() M.close() end, { buffer = buf, silent = true, nowait = true })
+
+  vim.api.nvim_create_autocmd("BufLeave", {
+    buffer = buf,
+    once = true,
+    callback = function()
+      M.close()
+    end,
+  })
+
+  return win, buf
+end
+
 return M

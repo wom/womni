@@ -244,4 +244,93 @@ H.test("reopening a hidden split opens in main area without replacing sidebar", 
   H.assert_true(new_w ~= nil and new_w ~= sb_win, "reopened in main area, not sidebar")
 end)
 
+H.test("sidebar [+] buttons create Space and open new-session picker", function()
+  local sp1 = store.get_space_by_name("neovim")
+  local sp2 = store.get_space_by_name("dotfiles")
+  spaces.switch_space(sp1.id)
+  store.state.sidebar_view = "spaces"
+  sidebar.open()
+  sidebar.render()
+  local sb_win = sidebar.find_win_in_tab(sp1.tabpage)
+  local meta = sidebar.row_meta_snapshot()
+
+  local header_row, sp2_row, sp2_item
+  for idx, item in ipairs(meta) do
+    if item.kind == "header" then header_row = idx end
+    if item.kind == "space" and item.id == sp2.id then
+      sp2_row = idx
+      sp2_item = item
+    end
+  end
+  H.assert_true(header_row ~= nil and sp2_row ~= nil, "spaces header and sp2 row found")
+
+  -- Header hit-testing: col == nil and title text are not clickable; [+] is clickable
+  H.assert_false(sidebar.has_clickable_row(header_row), "header not clickable without col")
+  H.assert_false(sidebar.has_clickable_row(header_row, 2), "Spaces title text not clickable")
+  H.assert_true(sidebar.has_clickable_row(header_row, 8), "Spaces [+] is clickable")
+
+  -- Activating Spaces [+] triggers new_space callback
+  local new_space_called = 0
+  local orig_new_space = actions.new_space
+  actions.new_space = function() new_space_called = new_space_called + 1 end
+  sidebar.activate_line(sb_win, header_row, 8)
+  actions.new_space = orig_new_space
+  H.assert_eq(new_space_called, 1, "Spaces [+] invoked new_space")
+
+  -- Clicking per-Space [+] right-edge opens new-session picker for that Space
+  local orig_collapsed = sp2.collapsed
+  sidebar.activate_line(sb_win, sp2_row, sp2_item.add_cols[1], { screenrow = sp2_row, screencol = sp2_item.add_cols[1] })
+  H.assert_true(menu.is_open(), "per-Space [+] opened new-session picker")
+  local picker_buf = vim.api.nvim_get_current_buf()
+  local picker_txt = table.concat(vim.api.nvim_buf_get_lines(picker_buf, 0, -1, false), "\n")
+  H.assert_contains(picker_txt, "[c] Start Codex")
+  H.assert_contains(picker_txt, "[p] Start Copilot")
+  H.assert_contains(picker_txt, "[a] Start agy")
+  H.assert_contains(picker_txt, "[t] Start Shell")
+  H.assert_eq(sp2.collapsed, orig_collapsed, "per-Space [+] did not fold Space")
+  menu.close()
+
+  -- Clicking col 1 still folds, col 5 still switches Space
+  sidebar.activate_line(sb_win, sp2_row, 1)
+  H.assert_eq(sp2.collapsed, not orig_collapsed, "col 1 still toggles Space fold")
+  sidebar.activate_line(sb_win, sp2_row, 5)
+  H.assert_eq(store.state.active_space_id, sp2.id, "col 5 still switches Space")
+
+  -- Agents view header [+] opens new-session picker including [N] New space
+  store.state.sidebar_view = "agents"
+  sidebar.render()
+  local agents_meta = sidebar.row_meta_snapshot()
+  local a_header_row, a_header_item
+  for idx, item in ipairs(agents_meta) do
+    if item.kind == "header" then
+      a_header_row = idx
+      a_header_item = item
+    end
+  end
+  H.assert_true(a_header_row ~= nil and a_header_item.add_cols ~= nil, "agents header has add_cols")
+  H.assert_false(sidebar.has_clickable_row(a_header_row, 2), "Agents title text not clickable")
+  H.assert_true(sidebar.has_clickable_row(a_header_row, a_header_item.add_cols[1]), "Agents [+] is clickable")
+  sidebar.activate_line(sb_win, a_header_row, a_header_item.add_cols[1])
+  H.assert_true(menu.is_open(), "Agents [+] opened picker")
+  local ap_txt = table.concat(vim.api.nvim_buf_get_lines(vim.api.nvim_get_current_buf(), 0, -1, false), "\n")
+  H.assert_contains(ap_txt, "[N] New space", "Agents [+] picker includes New space")
+  menu.close()
+
+  -- Empty Spaces view renders clickable [+] New space row
+  local saved_spaces = store.state.spaces
+  store.state.spaces = {}
+  store.state.sidebar_view = "spaces"
+  sidebar.render()
+  local empty_lines = table.concat(vim.api.nvim_buf_get_lines(sidebar.get_bufnr(), 0, -1, false), "\n")
+  H.assert_contains(empty_lines, "[+] New space", "empty Spaces view shows [+] New space")
+  local empty_meta = sidebar.row_meta_snapshot()
+  local action_row
+  for idx, item in ipairs(empty_meta) do
+    if item.kind == "new_space_action" then action_row = idx end
+  end
+  H.assert_true(action_row ~= nil and sidebar.has_clickable_row(action_row), "empty [+] New space row clickable")
+  store.state.spaces = saved_spaces
+  sidebar.render()
+end)
+
 H.summary("test_spaces_sidebar")

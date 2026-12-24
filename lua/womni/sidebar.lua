@@ -180,10 +180,14 @@ local function build_agents_lines(width, now_ts)
     table.insert(warn_parts, string.format("%s stale", icons.warn or "⚠"))
   end
 
-  local header = string.format("Agents %d", #matched_agents)
+  local header_prefix = string.format("Agents %d", #matched_agents)
+  local header = header_prefix .. " [+]"
+  local btn_start = vim.fn.strdisplaywidth(header_prefix) + 2
+  local btn_end = btn_start + 2
   table.insert(lines, header)
-  table.insert(meta, { kind = "header", key = "header:agents" })
-  table.insert(highlights, { line = #lines - 1, col = 0, end_col = #header, hl = "WomniHeader" })
+  table.insert(meta, { kind = "header", key = "header:agents", add_cols = { btn_start, btn_end } })
+  table.insert(highlights, { line = #lines - 1, col = 0, end_col = #header_prefix, hl = "WomniHeader" })
+  table.insert(highlights, { line = #lines - 1, col = #header_prefix + 1, end_col = #header, hl = "WomniAction" })
   if #warn_parts > 0 then
     table.insert(extmarks, {
       line = #lines - 1,
@@ -359,10 +363,12 @@ local function build_spaces_lines(width, now_ts)
   local highlights = {}
 
   local unmatched = store.state.unmatched or {}
-  local header = "Spaces"
+  local header_prefix = "Spaces"
+  local header = header_prefix .. " [+]"
   table.insert(lines, header)
-  table.insert(meta, { kind = "header", key = "header:spaces" })
-  table.insert(highlights, { line = #lines - 1, col = 0, end_col = #header, hl = "WomniHeader" })
+  table.insert(meta, { kind = "header", key = "header:spaces", add_cols = { 8, 10 } })
+  table.insert(highlights, { line = #lines - 1, col = 0, end_col = #header_prefix, hl = "WomniHeader" })
+  table.insert(highlights, { line = #lines - 1, col = #header_prefix + 1, end_col = #header, hl = "WomniAction" })
 
   local warn_parts = {}
   if #unmatched > 0 then
@@ -382,10 +388,10 @@ local function build_spaces_lines(width, now_ts)
   if #store.state.spaces == 0 then
     table.insert(lines, "")
     table.insert(meta, { kind = "spacer", key = "spacer:no_spaces" })
-    local empty = "  No spaces yet"
+    local empty = "  [+] New space"
     table.insert(lines, empty)
-    table.insert(meta, { kind = "empty", key = "empty" })
-    table.insert(highlights, { line = #lines - 1, col = 0, end_col = #empty, hl = "WomniDim" })
+    table.insert(meta, { kind = "new_space_action", key = "action:new_space" })
+    table.insert(highlights, { line = #lines - 1, col = 0, end_col = #empty, hl = "WomniAction" })
     return lines, meta, extmarks, highlights
   end
 
@@ -393,17 +399,25 @@ local function build_spaces_lines(width, now_ts)
     local arrow = sp.collapsed and (icons.collapsed or "▸") or (icons.expanded or "▾")
     local counts = M.space_counts(sp.id)
     local summary = format_space_summary(counts)
-    local line = string.format("%s %s", arrow, sp.name)
+    local line_raw = string.format("%s %s", arrow, sp.name)
     if summary ~= "" then
-      line = line .. " · " .. summary
+      line_raw = line_raw .. " · " .. summary
     end
+    local max_sp_width = math.max(8, width - 5)
+    local line = util.truncate_display(line_raw, max_sp_width)
     local hl = "WomniSpaceName"
     if counts.needs_you > 0 then
       hl = "WomniNeedsYou"
     end
+    local add_start = math.max(4, width - 2)
     table.insert(lines, line)
-    table.insert(meta, { kind = "space", key = "space:" .. sp.id, id = sp.id })
+    table.insert(meta, { kind = "space", key = "space:" .. sp.id, id = sp.id, add_cols = { add_start, width } })
     table.insert(highlights, { line = #lines - 1, col = 0, end_col = #line, hl = hl })
+    table.insert(extmarks, {
+      line = #lines - 1,
+      virt_text = { { "[+]", "WomniAction" } },
+      virt_text_pos = "right_align",
+    })
 
     if not sp.collapsed then
       local sessions = store.sessions_in_space(sp.id)
@@ -442,13 +456,20 @@ local function build_spaces_lines(width, now_ts)
   return lines, meta, extmarks, highlights
 end
 
-function M.has_clickable_row(line)
+function M.has_clickable_row(line, col)
   local item = row_meta[line]
   if not item then
     return false
   end
+  if item.kind == "header" then
+    if not col or not item.add_cols then
+      return false
+    end
+    return col >= item.add_cols[1] and col <= item.add_cols[2]
+  end
   return item.kind == "session"
     or item.kind == "space"
+    or item.kind == "new_space_action"
     or item.kind == "unmatched_item"
     or item.kind == "unmatched_group"
     or item.kind == "status_group"
@@ -485,7 +506,7 @@ function M.right_click_line(win, line, opts)
   return false
 end
 
-function M.activate_line(win, line, col)
+function M.activate_line(win, line, col, opts)
   local item = row_meta[line]
   if not item then
     return false
@@ -496,7 +517,22 @@ function M.activate_line(win, line, col)
   if item.key then
     selected_key = item.key
   end
-  if item.kind == "session" and callbacks.open_session then
+  if item.kind == "header" then
+    if item.add_cols and (not col or (col >= item.add_cols[1] and col <= item.add_cols[2])) then
+      if item.key == "header:spaces" and callbacks.new_space then
+        callbacks.new_space()
+        return true
+      elseif item.key == "header:agents" and callbacks.open_new_session then
+        local picker_opts = vim.tbl_extend("force", opts or {}, { include_new_space = true })
+        callbacks.open_new_session(nil, picker_opts)
+        return true
+      end
+    end
+    return false
+  elseif item.kind == "new_space_action" and callbacks.new_space then
+    callbacks.new_space()
+    return true
+  elseif item.kind == "session" and callbacks.open_session then
     callbacks.open_session(item.id)
     return true
   elseif item.kind == "space" then
@@ -508,6 +544,9 @@ function M.activate_line(win, line, col)
         M.render()
         return true
       end
+    elseif col and item.add_cols and col >= item.add_cols[1] and callbacks.open_new_session then
+      callbacks.open_new_session(item.id, opts)
+      return true
     elseif callbacks.switch_space then
       callbacks.switch_space(item.id)
       return true
@@ -578,6 +617,35 @@ local function setup_keymaps(buf)
   map("q", function()
     M.close()
   end, "Close sidebar")
+
+  map("N", function()
+    if callbacks.new_space then
+      callbacks.new_space()
+    end
+  end, "New Space")
+
+  local function open_add()
+    local item = M.current_item()
+    if item and item.kind == "space" then
+      if callbacks.open_new_session then
+        callbacks.open_new_session(item.id)
+      end
+    elseif item and item.kind == "session" then
+      local sess = store.get_session(item.id)
+      if sess and callbacks.open_new_session then
+        callbacks.open_new_session(sess.space_id)
+      end
+    elseif item and (item.key == "header:spaces" or item.kind == "new_space_action") then
+      if callbacks.new_space then
+        callbacks.new_space()
+      end
+    elseif callbacks.open_new_session then
+      callbacks.open_new_session(nil, { include_new_space = true })
+    end
+  end
+
+  map("+", open_add, "New session or Space")
+  map("a", open_add, "New session or Space")
 
   map("m", function()
     if callbacks.open_menu then

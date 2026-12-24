@@ -35,6 +35,8 @@ local function wire_callbacks()
     rename_session = function(sid) actions.rename_session(sid) end,
     rename_space = function(spid) actions.rename_space(spid) end,
     open_context = function(item, ctx_opts) menu.open_context(item, ctx_opts) end,
+    new_space = function() actions.new_space() end,
+    open_new_session = function(spid, ctx_opts) menu.open_new_session(spid, ctx_opts) end,
     stop_session = function(sid) actions.stop_current(sid) end,
     forget_session = function(sid) actions.forget_stopped(sid) end,
   })
@@ -198,10 +200,10 @@ local function register_keymaps()
     local function handle_click(in_terminal)
       local pos = vim.fn.getmousepos()
       if pos and pos.winid and pos.winid > 0 and sidebar.is_sidebar_win(pos.winid) then
-        if pos.line and pos.line >= 1 and pos.wincol and pos.wincol >= 1 and sidebar.has_clickable_row(pos.line) then
-          local winid, line, wincol = pos.winid, pos.line, pos.wincol
+        if pos.line and pos.line >= 1 and pos.wincol and pos.wincol >= 1 and sidebar.has_clickable_row(pos.line, pos.wincol) then
+          local winid, line, wincol, screenrow, screencol = pos.winid, pos.line, pos.wincol, pos.screenrow, pos.screencol
           vim.schedule(function()
-            sidebar.activate_line(winid, line, wincol)
+            sidebar.activate_line(winid, line, wincol, { screenrow = screenrow, screencol = screencol })
           end)
           return in_terminal and "<C-\\><C-n>" or ""
         end

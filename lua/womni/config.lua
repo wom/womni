@@ -96,6 +96,7 @@ function M.setup_highlights()
   set(0, "WomniStopped", { default = true, link = "Comment" })
   set(0, "WomniUnmatchedWarn", { default = true, bold = true, link = "WarningMsg" })
   set(0, "WomniSpaceName", { default = true, bold = true, link = "Title" })
+  set(0, "WomniAction", { default = true, bold = true, link = "Special" })
   set(0, "WomniDim", { default = true, link = "NonText" })
 end
 
