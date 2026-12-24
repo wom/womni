@@ -36,6 +36,7 @@ local function wire_callbacks()
     rename_space = function(spid) actions.rename_space(spid) end,
     open_context = function(item, ctx_opts) menu.open_context(item, ctx_opts) end,
     new_space = function() actions.new_space() end,
+    delete_space = function(spid) actions.delete_space(spid) end,
     open_new_session = function(spid, ctx_opts) menu.open_new_session(spid, ctx_opts) end,
     stop_session = function(sid) actions.stop_current(sid) end,
     forget_session = function(sid) actions.forget_stopped(sid) end,
@@ -166,6 +167,32 @@ local function register_commands()
     local dir = opts.args ~= "" and opts.args or nil
     actions.set_space_dir(nil, dir)
   end, { nargs = "?", complete = "dir", desc = "Change the active womni Space directory" })
+
+  vim.api.nvim_create_user_command("WomniDeleteSpace", function(opts)
+    local sp_id = nil
+    if opts.args ~= "" then
+      local sp = store.get_space_by_name(opts.args)
+      if not sp then
+        vim.notify("womni: Space not found: " .. opts.args, vim.log.levels.WARN)
+        return
+      end
+      sp_id = sp.id
+    end
+    actions.delete_space(sp_id, { force = opts.bang })
+  end, {
+    bang = true,
+    nargs = "?",
+    complete = function(arglead)
+      local names = {}
+      for _, sp in ipairs(store.state.spaces) do
+        if vim.startswith(sp.name, arglead) then
+          table.insert(names, sp.name)
+        end
+      end
+      return names
+    end,
+    desc = "Delete a womni Space (use ! to skip confirmation)",
+  })
 end
 
 local function register_keymaps()

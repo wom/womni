@@ -37,6 +37,7 @@ Run `:WomniSetupHooks` once to idempotently install `womni` hook entries alongsi
 | `:WomniReview` | Audit and review detached background sessions |
 | `:WomniSetupHooks` | Idempotently install/update hook entries |
 | `:WomniSpace [name] [dir]` | Create or switch to a Space |
+| `:WomniDeleteSpace[!] [name]` | Delete a Space (stops its sessions after confirmation; `!` skips prompt) |
 | `:WomniStop` | Stop the active session (retains saved entry) |
 | `:WomniForget` | Forget a stopped session entry |
 | `:WomniRename [label]` | Set a manual label on the active session |

@@ -683,4 +683,49 @@ function M.on_win_closed(closed_win_str)
   end
 end
 
+function M.close_space_tabpage(sp, opts)
+  opts = opts or {}
+  if not sp then
+    return
+  end
+  local tab = sp.tabpage
+  if tab and vim.api.nvim_tabpage_is_valid(tab) and #vim.api.nvim_list_tabpages() > 1 then
+    local function do_close()
+      if opts.switch_to_space_id then
+        local target_sp = store.get_space(opts.switch_to_space_id)
+        if target_sp and target_sp.tabpage and target_sp.tabpage ~= tab and vim.api.nvim_tabpage_is_valid(target_sp.tabpage) then
+          pcall(vim.api.nvim_set_current_tabpage, target_sp.tabpage)
+        end
+      end
+      if vim.api.nvim_get_current_tabpage() == tab then
+        for _, other_tab in ipairs(vim.api.nvim_list_tabpages()) do
+          if other_tab ~= tab then
+            pcall(vim.api.nvim_set_current_tabpage, other_tab)
+            break
+          end
+        end
+      end
+      if vim.api.nvim_tabpage_is_valid(tab) then
+        local tabnr = vim.api.nvim_tabpage_get_number(tab)
+        pcall(vim.cmd, tabnr .. "tabclose")
+      end
+    end
+    local prev_guard = win_closed_guard
+    win_closed_guard = true
+    local ok, err = pcall(function()
+      if opts.with_closing_guard then
+        opts.with_closing_guard(do_close)
+      else
+        do_close()
+      end
+    end)
+    win_closed_guard = prev_guard
+    if not ok then
+      vim.notify("womni: failed to close Space tab: " .. tostring(err), vim.log.levels.WARN)
+    end
+  end
+  sp.tabpage = nil
+  sp.last_win = nil
+end
+
 return M

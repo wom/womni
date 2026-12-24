@@ -556,6 +556,23 @@ function M.get_space_by_tabpage(tabpage)
   return nil
 end
 
+function M.remove_space(space_id)
+  if not space_id then
+    return nil
+  end
+  for i, sp in ipairs(M.state.spaces) do
+    if sp.id == space_id then
+      table.remove(M.state.spaces, i)
+      if M.state.active_space_id == space_id then
+        M.state.active_space_id = M.state.spaces[1] and M.state.spaces[1].id or nil
+      end
+      M.notify()
+      return sp
+    end
+  end
+  return nil
+end
+
 function M.get_active_space()
   local cur_tab = vim.api.nvim_get_current_tabpage()
   local by_tab = M.get_space_by_tabpage(cur_tab)

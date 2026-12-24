@@ -678,6 +678,13 @@ local function setup_keymaps(buf)
     end
   end, "Stop session")
 
+  map("X", function()
+    local item = M.current_item()
+    if item and item.kind == "space" and callbacks.delete_space then
+      callbacks.delete_space(item.id)
+    end
+  end, "Delete Space")
+
   map("f", function()
     local item = M.current_item()
     if item and item.kind == "session" and callbacks.forget_session then
@@ -894,6 +901,17 @@ function M.open(opts)
       vim.api.nvim_set_current_win(win)
     end
   end
+end
+
+function M.with_closing_guard(fn)
+  local prev = closing_guard
+  closing_guard = true
+  local ok, res = pcall(fn)
+  closing_guard = prev
+  if not ok then
+    error(res, 0)
+  end
+  return res
 end
 
 function M.close()

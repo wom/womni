@@ -101,7 +101,7 @@ function M.open(pre_menu_override)
   table.insert(lines, string.format("Current Space (%s)", cur_name))
   table.insert(lines, "  [c] Start Codex   [p] Start Copilot   [a] Start agy")
   table.insert(lines, "  [t] Start Shell   [x] Stop session    [f] Forget stopped")
-  table.insert(lines, "  [R] Rename space  [D] Change dir")
+  table.insert(lines, "  [R] Rename space  [D] Change dir    [X] Delete space")
   bindings["c"] = function() actions.start_provider("codex") end
   bindings["p"] = function() actions.start_provider("copilot") end
   bindings["a"] = function() actions.start_provider("agy") end
@@ -110,6 +110,7 @@ function M.open(pre_menu_override)
   bindings["f"] = function() actions.forget_stopped() end
   bindings["R"] = function() actions.rename_space() end
   bindings["D"] = function() actions.set_space_dir() end
+  bindings["X"] = function() actions.delete_space() end
 
   table.insert(lines, "")
   table.insert(lines, "UI / Host")
@@ -230,6 +231,7 @@ function M.open_context(item, opts)
         actions.start_provider("shell")
       end },
       { sep = true },
+      { key = "X", label = "Delete space", fn = function() actions.delete_space(sp.id) end },
       { key = "m", label = "Main menu", fn = function() M.open() end },
     }
   elseif item.kind == "session" then

@@ -333,4 +333,66 @@ H.test("sidebar [+] buttons create Space and open new-session picker", function(
   sidebar.render()
 end)
 
+H.test("delete_space stops live sessions, closes tab, keeps sidebar open, and protects attached_elsewhere", function()
+  local sp1 = store.get_space_by_name("neovim")
+  local sp2 = store.get_space_by_name("dotfiles")
+  spaces.switch_space(sp1.id)
+  store.state.sidebar_view = "spaces"
+  sidebar.open()
+  sidebar.render()
+
+  -- Create a Space with one live session and verify right-click menu exposes [X] Delete space
+  local sp_del = spaces.create_space("temp-del", env.space_a)
+  local s_live = terminal.start_session({ space = sp_del, provider = "shell" })
+  local s_stop = terminal.start_session({ space = sp_del, provider = "codex" })
+  terminal.stop_session(s_stop)
+  local live_tmux = s_live.tmux_session
+  local del_tab = sp_del.tabpage
+
+  sidebar.render()
+  local sb_win = sidebar.find_win_in_tab(vim.api.nvim_get_current_tabpage())
+  local del_row
+  for idx, item in ipairs(sidebar.row_meta_snapshot()) do
+    if item.kind == "space" and item.id == sp_del.id then del_row = idx end
+  end
+  H.assert_true(del_row ~= nil, "temp-del row found")
+  sidebar.right_click_line(sb_win, del_row, { screenrow = del_row, screencol = 4 })
+  H.assert_true(menu.is_open(), "context menu opened")
+  local ctx_txt = table.concat(vim.api.nvim_buf_get_lines(vim.api.nvim_get_current_buf(), 0, -1, false), "\n")
+  H.assert_contains(ctx_txt, "[X] Delete space", "context menu exposes Delete space")
+  menu.close()
+
+  -- Guard: attached_elsewhere refuses deletion and leaves Space + session intact
+  s_live.attached_elsewhere = true
+  local refused = actions.delete_space(sp_del.id, { force = true })
+  H.assert_false(refused, "refuses to delete Space with attached_elsewhere session")
+  H.assert_true(store.get_space(sp_del.id) ~= nil, "Space preserved after refusal")
+  H.assert_true(store.get_session(s_live.id) ~= nil, "session preserved after refusal")
+  s_live.attached_elsewhere = false
+
+  -- Force delete stops live tmux session, forgets all sessions, removes Space, closes tab, keeps sidebar open
+  local deleted = actions.delete_space(sp_del.id, { force = true })
+  H.assert_true(deleted, "delete_space succeeded")
+  H.assert_eq(store.get_space(sp_del.id), nil, "Space removed from store")
+  H.assert_eq(store.get_session(s_live.id), nil, "live session removed")
+  H.assert_eq(store.get_session(s_stop.id), nil, "stopped session removed")
+  H.assert_eq(ctx.mock_server.sessions[live_tmux], nil, "tmux session killed")
+  H.assert_false(vim.api.nvim_tabpage_is_valid(del_tab), "deleted Space tabpage closed")
+  H.assert_true(sidebar.is_open(), "global sidebar remained open")
+  H.assert_true(sidebar.find_win_in_tab(vim.api.nvim_get_current_tabpage()) ~= nil, "sidebar mirrored in remaining tab")
+
+  -- Reloading store confirms deletion persisted to disk
+  store.load()
+  H.assert_eq(store.get_space(sp_del.id), nil, "Space deletion persisted")
+  H.assert_true(store.get_space(sp1.id) ~= nil and store.get_space(sp2.id) ~= nil, "other Spaces untouched")
+
+  -- Deleting last remaining Space succeeds cleanly without closing Neovim
+  spaces.ensure_tabpage(store.get_space(sp1.id), { reuse_current = true })
+  spaces.ensure_tabpage(store.get_space(sp2.id))
+  H.assert_true(actions.delete_space(sp1.id, { force = true }), "delete sp1 ok")
+  H.assert_true(actions.delete_space(sp2.id, { force = true }), "delete last remaining Space ok")
+  H.assert_eq(#store.state.spaces, 0, "no Spaces remain")
+  H.assert_eq(store.state.active_space_id, nil, "active_space_id cleared")
+end)
+
 H.summary("test_spaces_sidebar")

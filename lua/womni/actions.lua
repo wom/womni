@@ -236,6 +236,129 @@ function M.set_space_dir(space_id, new_dir)
   return true
 end
 
+function M.delete_space(space_id, opts)
+  opts = opts or {}
+  local sp = (space_id and store.get_space(space_id)) or store.get_active_space()
+  if not sp then
+    vim.notify("womni: no space selected", vim.log.levels.INFO)
+    return false
+  end
+
+  local function inspect_sessions()
+    local sessions = store.sessions_in_space(sp.id)
+    local live_count = 0
+    local stopped_count = 0
+    local blocked = false
+    for _, sess in ipairs(sessions) do
+      if sess.status == "stopped" then
+        stopped_count = stopped_count + 1
+      else
+        live_count = live_count + 1
+        if sess.attached_elsewhere or sess.uncertain_owner then
+          blocked = true
+        end
+      end
+    end
+    return sessions, live_count, stopped_count, blocked
+  end
+
+  local _, live_count, stopped_count, blocked = inspect_sessions()
+  if blocked then
+    vim.notify(
+      string.format("womni: cannot delete Space '%s': contains session(s) attached elsewhere or with uncertain ownership", sp.name),
+      vim.log.levels.WARN
+    )
+    return false
+  end
+
+  local function do_delete()
+    local sessions, _, _, still_blocked = inspect_sessions()
+    if still_blocked then
+      vim.notify(
+        string.format("womni: cannot delete Space '%s': contains session(s) attached elsewhere or with uncertain ownership", sp.name),
+        vim.log.levels.WARN
+      )
+      return false
+    end
+
+    for _, sess in ipairs(sessions) do
+      if sess.status ~= "stopped" then
+        local ok, err = terminal.stop_session(sess)
+        if not ok then
+          vim.notify("womni: failed to stop session in Space '" .. sp.name .. "': " .. tostring(err), vim.log.levels.ERROR)
+          return false
+        end
+      end
+    end
+
+    for _, sess in ipairs(sessions) do
+      terminal.forget_session(sess)
+    end
+
+    local origin = status.get_triage_origin()
+    if origin and origin.space_id == sp.id then
+      status.clear_triage()
+    end
+
+    local next_sp = nil
+    for _, candidate in ipairs(store.state.spaces) do
+      if candidate.id ~= sp.id then
+        next_sp = candidate
+        break
+      end
+    end
+
+    local sp_name = sp.name
+    store.remove_space(sp.id)
+    spaces.close_space_tabpage(sp, {
+      with_closing_guard = sidebar.with_closing_guard,
+      switch_to_space_id = next_sp and next_sp.id or nil,
+    })
+
+    if next_sp then
+      spaces.switch_space(next_sp.id)
+      if sidebar.is_open() then
+        sidebar.sync_tab(vim.api.nvim_get_current_tabpage())
+      end
+    end
+
+    store.save()
+    store.notify()
+    if sidebar.is_open() then
+      sidebar.render()
+    end
+    vim.notify("womni: deleted Space '" .. sp_name .. "'", vim.log.levels.INFO)
+    return true
+  end
+
+  if opts.force then
+    return do_delete()
+  end
+
+  local prompt
+  if live_count > 0 or stopped_count > 0 then
+    prompt = string.format(
+      "Delete Space '%s' (%d running will be stopped, %d stopped)? [y/N]: ",
+      sp.name,
+      live_count,
+      stopped_count
+    )
+  else
+    prompt = string.format("Delete empty Space '%s'? [y/N]: ", sp.name)
+  end
+
+  vim.ui.input({ prompt = prompt }, function(answer)
+    if not answer then
+      return
+    end
+    local lowered = vim.trim(answer):lower()
+    if lowered == "y" or lowered == "yes" then
+      do_delete()
+    end
+  end)
+  return true
+end
+
 function M.rename_session(session_id, label)
   local sess = session_id and store.get_session(session_id)
     or store.get_session_by_bufnr(vim.api.nvim_get_current_buf())
