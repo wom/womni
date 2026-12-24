@@ -1,0 +1,247 @@
+local H = require("tests.helpers")
+local actions = require("womni.actions")
+local menu = require("womni.menu")
+local sidebar = require("womni.sidebar")
+local spaces = require("womni.spaces")
+local store = require("womni.store")
+local terminal = require("womni.terminal")
+local tmux = require("womni.tmux")
+
+local env = H.new_temp_env()
+local ctx = H.setup_fresh_womni(env)
+
+H.test("two Spaces use tab-local :tcd without mutating global :cd", function()
+  local orig_global = vim.fn.getcwd(-1, -1)
+  local sp1 = spaces.create_space("neovim", env.space_a)
+  local sp2 = spaces.create_space("dotfiles", env.space_b)
+
+  spaces.switch_space(sp1.id)
+  H.assert_eq(vim.fn.getcwd(-1, 0), env.space_a, "sp1 tab-local cwd")
+  spaces.switch_space(sp2.id)
+  H.assert_eq(vim.fn.getcwd(-1, 0), env.space_b, "sp2 tab-local cwd")
+  H.assert_eq(vim.fn.getcwd(-1, -1), orig_global, "global cwd untouched")
+end)
+
+H.test("terminal launch passes explicit cwd and leaves :tcd untouched", function()
+  local sp = store.get_space_by_name("neovim")
+  spaces.switch_space(sp.id)
+  local sess, err = terminal.start_session({ space = sp, provider = "codex", cwd = env.override_dir })
+  H.assert_true(sess ~= nil, err)
+  H.assert_eq(vim.fn.getcwd(-1, 0), env.space_a, "space :tcd unchanged after override launch")
+  local ts = ctx.mock_server.sessions[sess.tmux_session]
+  H.assert_true(ts ~= nil, "tmux session created")
+  H.assert_eq(ts.pane_current_path, env.override_dir, "tmux cwd uses override")
+  H.assert_eq(ts.opts["@womni_owner"], "1", "owner tag set")
+  H.assert_eq(ts.opts["@womni_session_id"], sess.id, "session_id tag set")
+  H.assert_eq(ts.opts["@womni_space_id"], sp.id, "space_id tag set")
+  H.assert_eq(ts.opts["@womni_run_id"], sess.run_id, "run_id tag set")
+  H.assert_eq(ts.opts["@womni_provider"], "codex", "provider tag set")
+  -- Verify $TMUX / $TMUX_PANE are truly cleared (not vim.NIL -> "v:null") with clear_env = true
+  local last_job = ctx.mock_jobs.launched[#ctx.mock_jobs.launched]
+  H.assert_true(last_job.opts.clear_env == true, "clear_env enabled on attach")
+  H.assert_eq(last_job.opts.env.TMUX, nil, "TMUX absent on attach")
+  H.assert_eq(last_job.opts.env.TMUX_PANE, nil, "TMUX_PANE absent on attach")
+  -- Verify isolated tmux conf includes required settings
+  local conf = tmux.conf_content()
+  H.assert_contains(conf, "set-titles on")
+  H.assert_contains(conf, "allow-passthrough on")
+  H.assert_contains(conf, "history-limit 50000")
+  H.assert_contains(conf, "remain-on-exit failed")
+  H.assert_contains(conf, 'terminal-features ",*:RGB"')
+  -- Verify exact-target "=" prefix on attach/kill/capture commands
+  local acmd = tmux.attach_cmd(sess.tmux_session)
+  H.assert_eq(acmd[#acmd], "=" .. sess.tmux_session, "attach uses exact target prefix")
+end)
+
+H.test("real vim.fn.jobstart with clear_env unsets TMUX (not v:null)", function()
+  local env_map = vim.fn.environ()
+  env_map.TMUX = nil
+  env_map.TMUX_PANE = nil
+  local out = {}
+  local j = vim.fn.jobstart({ "sh", "-c", 'printf "TMUX=%s PANE=%s" "${TMUX-UNSET}" "${TMUX_PANE-UNSET}"' }, {
+    clear_env = true,
+    env = env_map,
+    on_stdout = function(_, d) table.insert(out, table.concat(d)) end,
+  })
+  vim.fn.jobwait({ j }, 2000)
+  H.assert_eq(table.concat(out), "TMUX=UNSET PANE=UNSET", "child sees TMUX truly unset")
+end)
+
+H.test("plugin/womni.lua does not clobber user womni.setup({...}) options", function()
+  local config = require("womni.config")
+  local womni = require("womni")
+  local env_p = H.new_temp_env()
+  local prev_opts = vim.deepcopy(config.get())
+  local prev_loaded = vim.g.loaded_womni
+  vim.g.loaded_womni = nil
+  womni.setup({
+    state_dir = env_p.state_dir,
+    journal_dir = env_p.journal_dir,
+    sidebar_width = 44,
+    menu_key = "<leader>wm",
+  })
+  local plugin_path = vim.fs.joinpath(vim.fn.getcwd(), "plugin", "womni.lua")
+  if vim.uv.fs_stat(plugin_path) then
+    dofile(plugin_path)
+  end
+  H.assert_eq(config.get().sidebar_width, 44, "user sidebar_width preserved")
+  H.assert_eq(config.get().menu_key, "<leader>wm", "user menu_key preserved")
+  -- Restore original options and re-wire mock runner/jobstart without altering saved spaces
+  womni.setup(prev_opts)
+  vim.g.loaded_womni = prev_loaded
+  tmux.set_runner(function(argv)
+    local _, r = H.new_mock_tmux(require("womni.util"))
+    return r(argv)
+  end)
+  ctx = H.setup_fresh_womni(env)
+  local sp1 = store.get_space_by_name("neovim")
+  local sp2 = store.get_space_by_name("dotfiles")
+  spaces.ensure_tabpage(sp1, { reuse_current = true })
+  spaces.ensure_tabpage(sp2)
+  local s_existing = store.sessions_in_space(sp1.id)[1]
+  if s_existing then
+    s_existing.status = "unknown"
+    terminal.resume_session(s_existing)
+  end
+end)
+
+H.test("shared sidebar mirrors across TabEnter and preserves width", function()
+  local sp1 = store.get_space_by_name("neovim")
+  local sp2 = store.get_space_by_name("dotfiles")
+  spaces.switch_space(sp1.id)
+  sidebar.open()
+  local sb1 = sidebar.find_win_in_tab(sp1.tabpage)
+  H.assert_true(sb1 ~= nil, "sidebar open in sp1")
+  H.assert_true(sidebar.is_timer_running(), "timer active while sidebar visible")
+
+  spaces.switch_space(sp2.id)
+  local sb2 = sidebar.find_win_in_tab(sp2.tabpage)
+  H.assert_true(sb2 ~= nil, "sidebar mirrored in sp2 on TabEnter")
+  H.assert_eq(vim.api.nvim_win_get_buf(sb1), vim.api.nvim_win_get_buf(sb2), "same shared scratch buffer")
+end)
+
+H.test("WinClosed guard prevents trapping focus in sidebar and resets main pane options", function()
+  local sp2 = store.get_space_by_name("dotfiles")
+  spaces.switch_space(sp2.id)
+  local mains = spaces.main_windows(sp2.tabpage)
+  H.assert_eq(#mains, 1, "one main pane initially")
+  local closed = mains[1]
+  spaces.on_win_closed(tostring(closed))
+  pcall(vim.api.nvim_win_close, closed, true)
+  local after_mains = spaces.main_windows(sp2.tabpage)
+  H.assert_true(#after_mains >= 1, "guard opened replacement main pane")
+  H.assert_false(vim.wo[after_mains[1]].winfixwidth, "replacement pane does not inherit winfixwidth")
+  H.assert_true(sidebar.find_win_in_tab(sp2.tabpage) ~= nil, "sidebar still present")
+end)
+
+H.test("manual sidebar :q close updates is_open and CursorMoved updates selected_key", function()
+  local sp1 = store.get_space_by_name("neovim")
+  spaces.switch_space(sp1.id)
+  sidebar.open({ focus = true })
+  H.assert_true(sidebar.is_open())
+  local sb_win = sidebar.find_win_in_tab(sp1.tabpage)
+  local buf = sidebar.get_bufnr()
+  local nlines = vim.api.nvim_buf_line_count(buf)
+  if nlines >= 1 then
+    vim.api.nvim_win_set_cursor(sb_win, { 1, 0 })
+    vim.api.nvim_exec_autocmds("CursorMoved", { buffer = buf })
+    H.assert_true(sidebar.selected_key() ~= nil, "selected_key updated on CursorMoved")
+  end
+  vim.api.nvim_win_close(sb_win, true)
+  H.assert_false(sidebar.is_open(), "manual close resets is_open")
+  sidebar.open()
+  H.assert_true(sidebar.is_open(), "reopens in a single call")
+end)
+
+H.test("Agents vs Spaces view toggle, extmarks, and title precedence", function()
+  local sp1 = store.get_space_by_name("neovim")
+  local sp2 = store.get_space_by_name("dotfiles")
+  local s_shell = terminal.start_session({ space = sp1, provider = "shell" })
+  local s_cop = terminal.start_session({ space = sp2, provider = "copilot" })
+  s_cop.status = "needs_you"
+  s_cop.needs_you_since = 1700000001
+  s_cop.term_title = "live-term-title"
+  H.assert_eq(sidebar.row_title(s_cop), "live-term-title", "term_title over provider fallback")
+  s_cop.label = "manual-label"
+  H.assert_eq(sidebar.row_title(s_cop), "manual-label", "manual label over term_title")
+
+  store.state.sidebar_view = "agents"
+  sidebar.render()
+  local buf = sidebar.get_bufnr()
+  local lines = vim.api.nvim_buf_get_lines(buf, 0, -1, false)
+  local joined = table.concat(lines, "\n")
+  H.assert_contains(joined, "Agents 2", "matched agent count excludes shell")
+  H.assert_contains(joined, "Needs you 1", "needs you group header")
+  H.assert_contains(joined, "manual-label", "manual label rendered")
+  H.assert_not_contains(joined, "Shell", "plain shell excluded from Agents view")
+
+  local ns = vim.api.nvim_create_namespace("womni_sidebar")
+  local ems = vim.api.nvim_buf_get_extmarks(buf, ns, 0, -1, { details = true })
+  local has_right_align = false
+  for _, em in ipairs(ems) do
+    if em[4] and em[4].virt_text_pos == "right_align" then
+      has_right_align = true
+      break
+    end
+  end
+  H.assert_true(has_right_align, "right_align extmark present")
+
+  -- Toggle to Spaces view via action
+  actions.toggle_view()
+  H.assert_eq(store.state.sidebar_view, "spaces", "toggled to spaces view")
+  local sp_lines = table.concat(vim.api.nvim_buf_get_lines(buf, 0, -1, false), "\n")
+  H.assert_contains(sp_lines, "Spaces", "spaces header")
+  H.assert_contains(sp_lines, "neovim", "space 1 shown")
+  H.assert_contains(sp_lines, "dotfiles · 1 needs you", "space 2 shows agent count")
+  H.assert_contains(sp_lines, "Shell", "shell shown in spaces view")
+  H.assert_true(s_shell ~= nil, "shell session exists")
+end)
+
+H.test("sidebar timer stops when closed", function()
+  sidebar.close()
+  H.assert_false(sidebar.is_timer_running(), "timer stopped when sidebar hidden")
+end)
+
+H.test("popup menu opens with live previews and closes cleanly", function()
+  local win, buf = menu.open()
+  H.assert_true(vim.api.nvim_win_is_valid(win), "menu window valid")
+  local txt = table.concat(vim.api.nvim_buf_get_lines(buf, 0, -1, false), "\n")
+  H.assert_contains(txt, "[n] Next needing you")
+  H.assert_contains(txt, "dotfiles · Copilot")
+  H.assert_contains(txt, "[v] Switch view")
+  H.assert_contains(txt, "[L] Scrollback")
+  menu.close()
+  H.assert_false(menu.is_open(), "menu closed")
+end)
+
+H.test("scrollback captures tmux history into read-only scratch buffer", function()
+  local sp1 = store.get_space_by_name("neovim")
+  local sess = store.sessions_in_space(sp1.id)[1]
+  ctx.mock_server.sessions[sess.tmux_session].scrollback = "line-one\nline-two\n"
+  local buf, err = terminal.open_scrollback(sess)
+  H.assert_true(buf ~= nil, err)
+  H.assert_eq(vim.bo[buf].modifiable, false, "scrollback read-only")
+  local txt = table.concat(vim.api.nvim_buf_get_lines(buf, 0, -1, false), "\n")
+  H.assert_contains(txt, "line-one")
+  H.assert_contains(txt, "line-two")
+end)
+
+H.test("reopening a hidden split opens in main area without replacing sidebar", function()
+  local sp1 = store.get_space_by_name("neovim")
+  spaces.switch_space(sp1.id)
+  sidebar.open()
+  local sb_win = sidebar.find_win_in_tab(sp1.tabpage)
+  local sess = store.sessions_in_space(sp1.id)[1]
+  local orig_buf = sess.bufnr
+  -- Close split showing sess.bufnr (hiding it)
+  local w = spaces.find_win_with_buf(sp1.tabpage, orig_buf)
+  if w then
+    vim.api.nvim_win_close(w, true)
+  end
+  local reopened_buf = terminal.attach_session(sess)
+  H.assert_eq(reopened_buf, orig_buf, "reuses existing terminal buffer")
+  local new_w = spaces.find_win_with_buf(sp1.tabpage, orig_buf)
+  H.assert_true(new_w ~= nil and new_w ~= sb_win, "reopened in main area, not sidebar")
+end)
+
+H.summary("test_spaces_sidebar")

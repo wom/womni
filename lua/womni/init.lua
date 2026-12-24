@@ -1,0 +1,377 @@
+local actions = require("womni.actions")
+local config = require("womni.config")
+local journal = require("womni.journal")
+local menu = require("womni.menu")
+local providers = require("womni.providers")
+local review = require("womni.review")
+local sidebar = require("womni.sidebar")
+local spaces = require("womni.spaces")
+local status = require("womni.status")
+local store = require("womni.store")
+local terminal = require("womni.terminal")
+
+local M = {}
+
+local augroup = vim.api.nvim_create_augroup("womni", { clear = true })
+local initialized = false
+local mapped_menu_key = nil
+local mapped_mouse = false
+
+local function wire_callbacks()
+  status.set_sidebar_win_fn(sidebar.is_sidebar_win)
+  spaces.set_sidebar_callbacks({
+    is_sidebar_win = sidebar.is_sidebar_win,
+    sync_tab = sidebar.sync_tab,
+  })
+  spaces.set_placeholder_resume_fn(function(sess)
+    terminal.open_session(sess)
+  end)
+  sidebar.set_callbacks({
+    open_session = function(sid) actions.open_session(sid) end,
+    switch_space = function(spid) actions.select_space(spid) end,
+    open_review = function(opts) actions.open_review(opts) end,
+    toggle_view = function() actions.toggle_view() end,
+    open_menu = function() menu.open() end,
+    rename_session = function(sid) actions.rename_session(sid) end,
+    rename_space = function(spid) actions.rename_space(spid) end,
+    open_context = function(item, ctx_opts) menu.open_context(item, ctx_opts) end,
+    stop_session = function(sid) actions.stop_current(sid) end,
+    forget_session = function(sid) actions.forget_stopped(sid) end,
+  })
+  journal.set_handler(function(sess, ev)
+    providers.apply_event(sess, ev)
+  end)
+  store.clear_listeners()
+  store.on_change(function()
+    if sidebar.is_open() then
+      sidebar.render()
+    end
+  end)
+end
+
+local function register_commands()
+  vim.api.nvim_create_user_command("Womni", function()
+    actions.focus_sidebar()
+  end, { desc = "Open or focus the womni global sidebar" })
+
+  vim.api.nvim_create_user_command("WomniStart", function(opts)
+    local args = opts.fargs
+    local prov = args[1] or "shell"
+    local cwd = args[2]
+    actions.start_provider(prov, cwd)
+  end, {
+    nargs = "+",
+    complete = function(arglead, cmdline)
+      local before = cmdline:gsub("%s+$", "")
+      local parts = vim.split(before, "%s+", { trimempty = true })
+      local on_second_arg = (#parts >= 2 and cmdline:match("%s$")) or #parts >= 3
+      if on_second_arg then
+        return vim.fn.getcompletion(arglead, "dir")
+      end
+      local candidates = { "codex", "copilot", "agy", "shell" }
+      return vim.tbl_filter(function(c)
+        return vim.startswith(c, arglead)
+      end, candidates)
+    end,
+    desc = "Start a CLI agent or shell in the active Space",
+  })
+
+  vim.api.nvim_create_user_command("WomniToggleView", function()
+    actions.toggle_view()
+  end, { desc = "Toggle womni sidebar between Agents and Spaces views" })
+
+  vim.api.nvim_create_user_command("WomniMenu", function()
+    menu.open()
+  end, { desc = "Open the womni floating popup menu" })
+
+  vim.api.nvim_create_user_command("WomniNextInput", function()
+    actions.next_input()
+  end, { desc = "Jump to the oldest agent needing input across all Spaces" })
+
+  vim.api.nvim_create_user_command("WomniNextDone", function()
+    actions.next_done()
+  end, { desc = "Jump to the oldest unread completion across all Spaces" })
+
+  vim.api.nvim_create_user_command("WomniBack", function()
+    actions.back()
+  end, { desc = "Return to the pre-triage Space and exact pane" })
+
+  vim.api.nvim_create_user_command("WomniScrollback", function()
+    actions.scrollback()
+  end, { desc = "Open active tmux session scrollback in a scratch buffer" })
+
+  vim.api.nvim_create_user_command("WomniReview", function()
+    actions.open_review()
+  end, { desc = "Audit and review detached background sessions" })
+
+  vim.api.nvim_create_user_command("WomniSetupHooks", function()
+    actions.setup_hooks()
+  end, { desc = "Idempotently install womni hook entries for Codex, Copilot, and agy" })
+
+  vim.api.nvim_create_user_command("WomniSpace", function(opts)
+    local args = opts.fargs
+    if #args == 0 then
+      actions.new_space()
+      return
+    end
+    local name = args[1]
+    local dir = args[2]
+    local existing = store.get_space_by_name(name)
+    if existing and not dir then
+      actions.select_space(existing.id)
+    else
+      actions.new_space(name, dir)
+    end
+  end, {
+    nargs = "*",
+    complete = function(arglead, cmdline)
+      local before = cmdline:gsub("%s+$", "")
+      local parts = vim.split(before, "%s+", { trimempty = true })
+      local on_second_arg = (#parts >= 2 and cmdline:match("%s$")) or #parts >= 3
+      if on_second_arg then
+        return vim.fn.getcompletion(arglead, "dir")
+      end
+      local names = {}
+      for _, sp in ipairs(store.state.spaces) do
+        if vim.startswith(sp.name, arglead) then
+          table.insert(names, sp.name)
+        end
+      end
+      return names
+    end,
+    desc = "Create or switch to a womni Space",
+  })
+
+  vim.api.nvim_create_user_command("WomniStop", function()
+    actions.stop_current()
+  end, { desc = "Stop the active womni session" })
+
+  vim.api.nvim_create_user_command("WomniForget", function()
+    actions.forget_stopped()
+  end, { desc = "Forget a stopped womni session" })
+
+  vim.api.nvim_create_user_command("WomniRename", function(opts)
+    local label = opts.args ~= "" and opts.args or nil
+    actions.rename_session(nil, label)
+  end, { nargs = "?", desc = "Set manual label on the active womni session" })
+
+  vim.api.nvim_create_user_command("WomniRenameSpace", function(opts)
+    local name = opts.args ~= "" and opts.args or nil
+    actions.rename_space(nil, name)
+  end, { nargs = "?", desc = "Rename the active womni Space" })
+
+  vim.api.nvim_create_user_command("WomniSpaceDir", function(opts)
+    local dir = opts.args ~= "" and opts.args or nil
+    actions.set_space_dir(nil, dir)
+  end, { nargs = "?", complete = "dir", desc = "Change the active womni Space directory" })
+end
+
+local function register_keymaps()
+  local key = config.get().menu_key
+  if mapped_menu_key and mapped_menu_key ~= key then
+    pcall(vim.keymap.del, { "n", "t" }, mapped_menu_key)
+    mapped_menu_key = nil
+  end
+  if key and key ~= "" then
+    vim.keymap.set("n", key, function()
+      menu.open()
+    end, { silent = true, desc = "Open womni popup menu" })
+    vim.keymap.set("t", key, function()
+      local pre = {
+        win = vim.api.nvim_get_current_win(),
+        buf = vim.api.nvim_get_current_buf(),
+        mode = "t",
+      }
+      pcall(vim.cmd, "stopinsert")
+      vim.schedule(function()
+        menu.open(pre)
+      end)
+    end, { silent = true, desc = "Open womni popup menu" })
+    mapped_menu_key = key
+  end
+  if mapped_mouse then
+    pcall(vim.keymap.del, { "n", "t" }, "<LeftMouse>")
+    pcall(vim.keymap.del, { "n", "t" }, "<RightMouse>")
+    mapped_mouse = false
+  end
+  if config.get().click_to_open ~= false then
+    local function handle_click(in_terminal)
+      local pos = vim.fn.getmousepos()
+      if pos and pos.winid and pos.winid > 0 and sidebar.is_sidebar_win(pos.winid) then
+        if pos.line and pos.line >= 1 and pos.wincol and pos.wincol >= 1 and sidebar.has_clickable_row(pos.line) then
+          local winid, line, wincol = pos.winid, pos.line, pos.wincol
+          vim.schedule(function()
+            sidebar.activate_line(winid, line, wincol)
+          end)
+          return in_terminal and "<C-\\><C-n>" or ""
+        end
+      end
+      return "<LeftMouse>"
+    end
+    local function handle_right_click(in_terminal)
+      local pos = vim.fn.getmousepos()
+      if pos and pos.winid and pos.winid > 0 and sidebar.is_sidebar_win(pos.winid) then
+        if pos.line and pos.line >= 1 and pos.wincol and pos.wincol >= 1 and sidebar.has_right_clickable_row(pos.line) then
+          local winid, line, screenrow, screencol = pos.winid, pos.line, pos.screenrow, pos.screencol
+          vim.schedule(function()
+            sidebar.right_click_line(winid, line, { screenrow = screenrow, screencol = screencol })
+          end)
+          return in_terminal and "<C-\\><C-n>" or ""
+        end
+      end
+      return "<RightMouse>"
+    end
+    vim.keymap.set("n", "<LeftMouse>", function() return handle_click(false) end, { expr = true, silent = true, desc = "Click womni sidebar row" })
+    vim.keymap.set("t", "<LeftMouse>", function() return handle_click(true) end, { expr = true, silent = true, desc = "Click womni sidebar row" })
+    vim.keymap.set("n", "<RightMouse>", function() return handle_right_click(false) end, { expr = true, silent = true, desc = "Right-click rename womni Space or session" })
+    vim.keymap.set("t", "<RightMouse>", function() return handle_right_click(true) end, { expr = true, silent = true, desc = "Right-click rename womni Space or session" })
+    mapped_mouse = true
+  end
+end
+
+local function register_autocmds()
+  vim.api.nvim_clear_autocmds({ group = augroup })
+
+  vim.api.nvim_create_autocmd("TabLeave", {
+    group = augroup,
+    callback = function()
+      local sp = store.get_space_by_tabpage(vim.api.nvim_get_current_tabpage())
+      if sp then
+        spaces.snapshot_layout(sp)
+      end
+    end,
+  })
+
+  vim.api.nvim_create_autocmd("TabEnter", {
+    group = augroup,
+    callback = function()
+      sidebar.sync_tab(vim.api.nvim_get_current_tabpage())
+      local sp = store.get_space_by_tabpage(vim.api.nvim_get_current_tabpage())
+      if sp then
+        store.state.active_space_id = sp.id
+      end
+      status.acknowledge_viewed()
+    end,
+  })
+
+  vim.api.nvim_create_autocmd({ "WinEnter", "BufEnter" }, {
+    group = augroup,
+    callback = function(ev)
+      spaces.on_win_enter()
+      if ev.buf and vim.api.nvim_buf_is_valid(ev.buf) then
+        terminal.sync_buf_title(ev.buf)
+      end
+      status.acknowledge_viewed()
+    end,
+  })
+
+  vim.api.nvim_create_autocmd("WinClosed", {
+    group = augroup,
+    callback = function(ev)
+      spaces.on_win_closed(ev.match)
+    end,
+  })
+
+  vim.api.nvim_create_autocmd("WinResized", {
+    group = augroup,
+    callback = function()
+      sidebar.on_win_resized()
+    end,
+  })
+
+  vim.api.nvim_create_autocmd("ColorScheme", {
+    group = augroup,
+    callback = function()
+      config.setup_highlights()
+    end,
+  })
+
+  vim.api.nvim_create_autocmd("TermRequest", {
+    group = augroup,
+    callback = function(ev)
+      -- Neovim 0.11+ passes ev.data.sequence; Neovim 0.10 passes string ev.data / vim.v.termrequest
+      local seq = (type(ev.data) == "table" and ev.data.sequence)
+        or (type(ev.data) == "string" and ev.data)
+        or vim.v.termrequest
+      if seq then
+        terminal.handle_term_request(ev.buf, seq)
+      end
+    end,
+  })
+
+  vim.api.nvim_create_autocmd("FocusLost", {
+    group = augroup,
+    callback = function()
+      status.set_ui_focused(false)
+    end,
+  })
+
+  vim.api.nvim_create_autocmd("FocusGained", {
+    group = augroup,
+    callback = function()
+      status.set_ui_focused(true)
+      journal.replay_all()
+      status.acknowledge_viewed()
+    end,
+  })
+
+  vim.api.nvim_create_autocmd("VimLeavePre", {
+    group = augroup,
+    callback = function()
+      review.stop_poll_timer()
+      spaces.snapshot_all()
+      store.save()
+      journal.stop()
+      providers.stop_all_watches()
+    end,
+  })
+
+  vim.api.nvim_create_autocmd("StdinReadPre", {
+    group = augroup,
+    once = true,
+    callback = function()
+      review.mark_stdin_read()
+    end,
+  })
+
+  vim.api.nvim_create_autocmd("VimEnter", {
+    group = augroup,
+    callback = function()
+      if review.should_auto_audit() then
+        local res = review.audit()
+        if store.state.active_space_id and store.get_space(store.state.active_space_id) then
+          spaces.switch_space(store.state.active_space_id)
+        end
+        if res and #res.entries > 0 then
+          review.open({ skip_audit = true })
+        end
+        review.start_poll_timer()
+      end
+    end,
+  })
+end
+
+function M.setup(opts)
+  config.setup(opts)
+  if opts and opts.default_view then
+    store.state.sidebar_view = opts.default_view
+  end
+  if opts and opts.sidebar_width then
+    store.state.sidebar_width = opts.sidebar_width
+  end
+  -- Load persisted store quietly if it exists (never creating dirs or mutating files on startup)
+  pcall(store.load)
+  wire_callbacks()
+  register_commands()
+  register_keymaps()
+  register_autocmds()
+  initialized = true
+  vim.g.loaded_womni = true
+  return M
+end
+
+function M.is_initialized()
+  return initialized
+end
+
+return M

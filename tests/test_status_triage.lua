@@ -1,0 +1,401 @@
+local H = require("tests.helpers")
+local actions = require("womni.actions")
+local config = require("womni.config")
+local hooks = require("womni.hooks")
+local journal = require("womni.journal")
+local copilot_adapter = require("womni.providers.copilot")
+local spaces = require("womni.spaces")
+local status = require("womni.status")
+local store = require("womni.store")
+local terminal = require("womni.terminal")
+local util = require("womni.util")
+
+local env = H.new_temp_env()
+local ctx = H.setup_fresh_womni(env)
+
+local function run_reporter(args, stdin_json, extra_env)
+  local rpath = config.get().reporter_path
+  local cmd = { rpath }
+  for _, a in ipairs(args or {}) do
+    table.insert(cmd, a)
+  end
+  local res = vim.system(cmd, {
+    text = true,
+    stdin = stdin_json,
+    env = extra_env,
+    clear_env = false,
+  }):wait()
+  return res
+end
+
+H.test("womni-report unmanaged run prints {} and exits 0", function()
+  local res = run_reporter({ "--provider", "codex" }, '{"hook_event_name":"Stop"}', {
+    WOMNI_RUN_ID = "",
+    WOMNI_JOURNAL_DIR = "",
+  })
+  H.assert_eq(res.code, 0, "exit 0")
+  H.assert_eq(vim.trim(res.stdout), "{}", "strict protojson empty object")
+end)
+
+H.test("womni-report enforces Codex subagent guard and strips prompt/tool content", function()
+  local run_id = "r_guard_test"
+  -- Different CODEX_THREAD_ID should be ignored
+  local r1 = run_reporter({ "--provider", "codex" }, vim.json.encode({
+    hook_event_name = "SessionStart",
+    session_id = "child-thread",
+    transcript_path = "/tmp/t.jsonl",
+  }), {
+    WOMNI_RUN_ID = run_id,
+    WOMNI_JOURNAL_DIR = env.journal_dir,
+    CODEX_THREAD_ID = "parent-thread",
+  })
+  H.assert_eq(r1.code, 0)
+  H.assert_eq(vim.trim(r1.stdout), "{}")
+  H.assert_false(util.file_exists(journal.journal_path(run_id)), "subagent ignored")
+
+  -- SessionStart missing transcript_path ignored
+  local r2 = run_reporter({ "--provider", "codex" }, vim.json.encode({
+    hook_event_name = "SessionStart",
+    session_id = "parent-thread",
+  }), {
+    WOMNI_RUN_ID = run_id,
+    WOMNI_JOURNAL_DIR = env.journal_dir,
+    CODEX_THREAD_ID = "parent-thread",
+  })
+  H.assert_eq(r2.code, 0)
+  H.assert_false(util.file_exists(journal.journal_path(run_id)), "empty transcript_path ignored")
+
+  -- Invalid path-traversal WOMNI_RUN_ID rejected safely (still prints {} and exits 0)
+  local r_trav = run_reporter({ "--provider", "codex" }, vim.json.encode({
+    hook_event_name = "Stop",
+    session_id = "parent-thread",
+    transcript_path = "/tmp/t.jsonl",
+  }), {
+    WOMNI_RUN_ID = "../escape",
+    WOMNI_JOURNAL_DIR = env.journal_dir,
+  })
+  H.assert_eq(r_trav.code, 0)
+  H.assert_eq(vim.trim(r_trav.stdout), "{}")
+  H.assert_false(util.file_exists(vim.fs.joinpath(env.base, "escape.jsonl")), "path traversal blocked")
+
+  -- Non-SessionStart Codex event without transcript_path rejected
+  local r_no_tp = run_reporter({ "--provider", "codex" }, vim.json.encode({
+    hook_event_name = "PermissionRequest",
+    session_id = "subagent-id",
+  }), {
+    WOMNI_RUN_ID = "r_no_tp",
+    WOMNI_JOURNAL_DIR = env.journal_dir,
+  })
+  H.assert_eq(r_no_tp.code, 0)
+  H.assert_false(util.file_exists(journal.journal_path("r_no_tp")), "non-SessionStart without transcript_path rejected")
+
+  -- Valid PermissionRequest writes metadata without prompt or tool_input
+  local r3 = run_reporter({ "--provider", "codex" }, vim.json.encode({
+    hook_event_name = "PermissionRequest",
+    session_id = "parent-thread",
+    transcript_path = "/tmp/t.jsonl",
+    tool_name = "shell",
+    tool_input = { command = "SECRET_CMD" },
+    prompt = "SECRET_PROMPT",
+  }), {
+    WOMNI_RUN_ID = run_id,
+    WOMNI_JOURNAL_DIR = env.journal_dir,
+    CODEX_THREAD_ID = "parent-thread",
+  })
+  H.assert_eq(r3.code, 0)
+  H.assert_eq(vim.trim(r3.stdout), "{}")
+  local raw = util.read_file(journal.journal_path(run_id))
+  H.assert_contains(raw, "PermissionRequest")
+  H.assert_contains(raw, "parent-thread")
+  H.assert_not_contains(raw, "SECRET_CMD", "no tool content persisted")
+  H.assert_not_contains(raw, "SECRET_PROMPT", "no prompt content persisted")
+end)
+
+H.test("womni-report normalizes Copilot camelCase and agy protojson", function()
+  local run_id = "r_norm_test"
+  local r1 = run_reporter({ "--provider", "copilot" }, vim.json.encode({
+    hookEventName = "Notification",
+    sessionId = "cop-123",
+    notificationType = "permission_prompt",
+  }), {
+    WOMNI_RUN_ID = run_id,
+    WOMNI_JOURNAL_DIR = env.journal_dir,
+  })
+  H.assert_eq(r1.code, 0)
+  H.assert_eq(vim.trim(r1.stdout), "{}")
+
+  local r2 = run_reporter({ "--provider", "agy" }, vim.json.encode({
+    hook_event_name = "Stop",
+    conversationId = "agy-456",
+    fullyIdle = false,
+  }), {
+    WOMNI_RUN_ID = run_id,
+    WOMNI_JOURNAL_DIR = env.journal_dir,
+  })
+  H.assert_eq(r2.code, 0)
+  H.assert_eq(vim.trim(r2.stdout), "{}")
+
+  local raw = util.read_file(journal.journal_path(run_id))
+  H.assert_contains(raw, '"native_id":"cop-123"')
+  H.assert_contains(raw, '"notification_type":"permission_prompt"')
+  H.assert_contains(raw, '"native_id":"agy-456"')
+  H.assert_contains(raw, '"fully_idle":false')
+end)
+
+H.test("journal replay deduplicates event_ids and ignores stale run_ids", function()
+  local sp = spaces.create_space("proj", env.space_a)
+  local sess = terminal.start_session({ space = sp, provider = "codex" })
+  local jpath = journal.journal_path(sess.run_id)
+  local lines = {
+    vim.json.encode({ event_id = "e1", provider = "codex", run_id = sess.run_id, event = "UserPromptSubmit", ts = 100 }),
+    vim.json.encode({ event_id = "e1", provider = "codex", run_id = sess.run_id, event = "Stop", ts = 101 }), -- duplicate event_id!
+    vim.json.encode({ event_id = "e2", provider = "codex", run_id = "old_run_id", event = "PermissionRequest", ts = 102 }), -- stale run_id!
+  }
+  util.atomic_write_file(jpath, table.concat(lines, "\n") .. "\n")
+  local applied = journal.replay_run(sess.run_id)
+  H.assert_eq(applied, 1, "only unique matching-run event applied")
+  H.assert_eq(sess.status, "working", "status stayed working")
+end)
+
+H.test("Copilot events.jsonl clears Needs you and switches watcher on new native_id", function()
+  local sp = store.get_space_by_name("proj")
+  local sess = terminal.start_session({ space = sp, provider = "copilot" })
+  local ev_dir_1 = vim.fs.joinpath(env.copilot_dir, "conv-1")
+  vim.fn.mkdir(ev_dir_1, "p")
+  sess.native_id = "conv-1"
+  copilot_adapter.watch_session(sess)
+  H.assert_eq(copilot_adapter.watched_native_id(sess.id), "conv-1")
+
+  local p1 = vim.fs.joinpath(ev_dir_1, "events.jsonl")
+  util.atomic_write_file(p1, vim.json.encode({ type = "permission.requested", data = { toolName = "bash" } }) .. "\n")
+  copilot_adapter.poll_events(sess)
+  H.assert_eq(sess.status, "needs_you", "permission.requested -> needs_you")
+
+  -- Append permission.completed
+  local cur = util.read_file(p1)
+  util.atomic_write_file(p1, cur .. vim.json.encode({ type = "permission.completed" }) .. "\n")
+  copilot_adapter.poll_events(sess)
+  H.assert_eq(sess.status, "working", "permission.completed cleared needs_you")
+
+  -- Conversation switch via hook event switches watcher
+  local ev_dir_2 = vim.fs.joinpath(env.copilot_dir, "conv-2")
+  vim.fn.mkdir(ev_dir_2, "p")
+  require("womni.providers").apply_event(sess, {
+    event = "UserPromptSubmit",
+    run_id = sess.run_id,
+    native_id = "conv-2",
+    ts = 200,
+  })
+  H.assert_eq(sess.native_id, "conv-2", "native_id updated")
+  H.assert_eq(copilot_adapter.watched_native_id(sess.id), "conv-2", "watcher switched")
+end)
+
+H.test("agy respects fullyIdle:false and detects OSC 0/2 N needs you title", function()
+  local sp = store.get_space_by_name("proj")
+  local sess = terminal.start_session({ space = sp, provider = "agy" })
+  require("womni.providers").apply_event(sess, {
+    event = "Stop",
+    run_id = sess.run_id,
+    native_id = "agy-conv-1",
+    fully_idle = false,
+    ts = 210,
+  })
+  H.assert_eq(sess.status, "working", "fullyIdle:false keeps working")
+
+  -- OSC 2 title sequence with "1 needs you"
+  terminal.handle_term_request(sess.bufnr, "\27]2;1 needs you · approve\7")
+  H.assert_eq(sess.status, "needs_you", "OSC 2 triggers needs_you")
+  H.assert_eq(sess.needs_you_source, "title")
+
+  -- Title resolving away restores pre-title status ("working" here because fullyIdle:false set it)
+  terminal.handle_term_request(sess.bufnr, "\27]2;agy · working\7")
+  H.assert_eq(sess.status, "working", "resolved title restores pre-title working status")
+
+  -- When starting from idle, empty OSC 2 reset clears term_title and restores idle
+  sess.status = "idle"
+  terminal.handle_term_request(sess.bufnr, "\27]2;1 needs you · approve\7")
+  H.assert_eq(sess.status, "needs_you")
+  terminal.handle_term_request(sess.bufnr, "\27]2;2 needs you · approve\7")
+  H.assert_eq(sess.needs_you_reason, "2 needs you", "updated needs_you count reason")
+  terminal.handle_term_request(sess.bufnr, "\27]2;\7")
+  H.assert_eq(sess.term_title, nil, "empty OSC 2 clears term_title")
+  H.assert_eq(sess.status, "idle", "empty OSC 2 clears title-triggered needs_you back to idle")
+end)
+
+H.test("Codex does not overwrite established native_id from non-SessionStart events", function()
+  local sp = store.get_space_by_name("proj")
+  local sess = terminal.start_session({ space = sp, provider = "codex" })
+  require("womni.providers").apply_event(sess, {
+    event = "SessionStart",
+    run_id = sess.run_id,
+    native_id = "parent-conv",
+    ts = 220,
+  })
+  H.assert_eq(sess.native_id, "parent-conv")
+  require("womni.providers").apply_event(sess, {
+    event = "PreToolUse",
+    run_id = sess.run_id,
+    native_id = "subagent-conv",
+    ts = 221,
+  })
+  H.assert_eq(sess.native_id, "parent-conv", "established native_id preserved")
+end)
+
+H.test("jumping to Agent B in Space 2 does not acknowledge unread Done on sibling Agent A", function()
+  local sp1 = store.get_space_by_name("proj")
+  local sp2 = spaces.create_space("sibling_test", env.space_b)
+  spaces.switch_space(sp2.id)
+  local a_done = terminal.start_session({ space = sp2, provider = "codex" })
+  local b_need = terminal.start_session({ space = sp2, provider = "copilot" })
+  a_done.status = "done"
+  a_done.done_since = 100
+  b_need.status = "needs_you"
+  b_need.needs_you_since = 100
+  -- Mark a_done's window as sp2.last_win
+  sp2.last_win = spaces.find_win_with_buf(sp2.tabpage, a_done.bufnr)
+  spaces.switch_space(sp1.id)
+  -- Jump to b_need from sp1; a_done must stay unread Done!
+  actions.next_input()
+  H.assert_eq(a_done.status, "done", "sibling unread Done NOT falsely acknowledged")
+  -- Restore clean focus
+  actions.back()
+end)
+
+H.test("TermRequest accepts Neovim 0.10 string payload", function()
+  local sp = store.get_space_by_name("proj")
+  local sess = terminal.start_session({ space = sp, provider = "agy" })
+  vim.api.nvim_exec_autocmds("TermRequest", {
+    group = "womni",
+    buffer = sess.bufnr,
+    data = "\27]2;1 needs you · v10\7",
+  })
+  H.assert_eq(sess.status, "needs_you", "string TermRequest handled")
+end)
+
+H.test("focus rules: viewed turn->Idle, bg turns->Done, viewing 1 leaves other Done, focusing Needs you never clears it", function()
+  local sp1 = store.get_space_by_name("proj")
+  local sp2 = spaces.create_space("other", env.space_b)
+  spaces.switch_space(sp1.id)
+  local s1 = terminal.start_session({ space = sp1, provider = "codex" })
+  local s2 = terminal.start_session({ space = sp2, provider = "codex" })
+
+  -- s2 is actively viewed right now: finishing goes straight to Idle
+  status.set_ui_focused(true)
+  status.transition(s2, "done", { ts = 300 })
+  H.assert_eq(s2.status, "idle", "actively viewed turn goes straight to idle")
+
+  -- UI loses focus (working in another app): both s1 and s2 go to Done
+  status.set_ui_focused(false)
+  status.transition(s1, "done", { ts = 301 })
+  status.transition(s2, "done", { ts = 302 })
+  H.assert_eq(s1.status, "done", "bg turn 1 stays done")
+  H.assert_eq(s2.status, "done", "bg turn 2 stays done")
+
+  -- UI regains focus while looking at s2: ONLY s2 moves to Idle
+  status.set_ui_focused(true)
+  status.acknowledge_viewed()
+  H.assert_eq(s2.status, "idle", "viewed s2 acknowledged")
+  H.assert_eq(s1.status, "done", "unviewed s1 remains done")
+
+  -- Focusing a needs_you session does NOT clear needs_you
+  status.transition(s2, "needs_you", { ts = 303, reason = "approve" })
+  status.acknowledge_viewed()
+  H.assert_eq(s2.status, "needs_you", "focusing never clears needs_you")
+end)
+
+H.test("chained NextInput and Back return to exact origin pane and Normal mode", function()
+  -- Reset statuses
+  for _, s in ipairs(store.all_sessions()) do
+    s.status = "idle"
+    s.needs_you_since = nil
+  end
+  local sp1 = store.get_space_by_name("proj")
+  local sp2 = store.get_space_by_name("other")
+  spaces.switch_space(sp1.id)
+  vim.cmd("rightbelow vsplit")
+  local editor_buf = vim.api.nvim_create_buf(true, false)
+  local editor_win = vim.api.nvim_get_current_win()
+  vim.api.nvim_win_set_buf(editor_win, editor_buf)
+  sp1.last_win = editor_win
+
+  local a1 = terminal.start_session({ space = sp2, provider = "codex" })
+  local a2 = terminal.start_session({ space = sp2, provider = "copilot" })
+  a1.status = "needs_you"
+  a1.needs_you_since = 100
+  a2.status = "needs_you"
+  a2.needs_you_since = 200
+
+  -- Start from editor pane in sp1
+  spaces.switch_space(sp1.id)
+  vim.api.nvim_set_current_win(editor_win)
+  vim.cmd("stopinsert")
+
+  -- Jump to oldest (a1)
+  local t1 = actions.next_input()
+  H.assert_eq(t1.id, a1.id, "oldest needs_you jumped first")
+  -- Resolve a1, chain to a2
+  a1.status = "working"
+  local t2 = actions.next_input()
+  H.assert_eq(t2.id, a2.id, "chained jump to second needs_you")
+
+  -- Back returns to original editor pane in sp1 (NOT a1!)
+  local ok_back = actions.back()
+  H.assert_true(ok_back, "back succeeded")
+  H.assert_eq(vim.api.nvim_get_current_win(), editor_win, "returned to original editor pane")
+  H.assert_eq(vim.api.nvim_get_current_tabpage(), sp1.tabpage, "returned to original space")
+end)
+
+H.test("WomniSetupHooks is idempotent and preserves existing user and herdr hooks", function()
+  util.atomic_write_json(env.codex_hooks, {
+    hooks = {
+      Stop = { { hooks = { { type = "command", command = "my-user-hook" } } } },
+    },
+  })
+  util.atomic_write_json(env.agy_hooks, {
+    herdr = { Stop = { { hooks = { { type = "command", command = "herdr-stop" } } } } },
+  })
+
+  hooks.setup_all()
+  hooks.setup_all() -- second run must be idempotent
+
+  local codex = util.read_json(env.codex_hooks)
+  H.assert_eq(#codex.hooks.Stop, 2, "1 user hook + 1 womni hook (no duplicates)")
+  H.assert_eq(codex.hooks.Stop[1].hooks[1].command, "my-user-hook")
+
+  local copilot = util.read_json(env.copilot_hooks)
+  H.assert_true(copilot.hooks.Stop[1].bash ~= nil, "Copilot hook includes POSIX bash key")
+
+  local agy = util.read_json(env.agy_hooks)
+  H.assert_true(agy.herdr ~= nil, "herdr bucket preserved")
+  H.assert_true(agy.womni ~= nil, "womni bucket added")
+  H.assert_eq(agy.womni.PreToolUse[1].matcher, "ask_question", "ask_question matcher set")
+
+  local status_chk = hooks.check_hooks()
+  H.assert_true(status_chk.codex.installed)
+  H.assert_true(status_chk.copilot.installed)
+  H.assert_true(status_chk.agy.installed)
+end)
+
+H.test("WomniSetupHooks refuses to overwrite malformed existing JSON hooks", function()
+  local bad_codex = vim.fs.joinpath(env.hooks_dir, "bad_codex.json")
+  local bad_agy = vim.fs.joinpath(env.hooks_dir, "bad_agy.json")
+  util.atomic_write_file(bad_codex, "{ invalid json")
+  util.atomic_write_file(bad_agy, "{ herdr: broken }")
+  local ok1, err1 = hooks.setup_codex(bad_codex)
+  H.assert_false(ok1)
+  H.assert_contains(err1, "refusing to overwrite")
+  H.assert_eq(util.read_file(bad_codex), "{ invalid json", "original codex file preserved")
+  local ok2, err2 = hooks.setup_agy(bad_agy)
+  H.assert_false(ok2)
+  H.assert_contains(err2, "refusing to overwrite")
+  H.assert_eq(util.read_file(bad_agy), "{ herdr: broken }", "original agy file preserved")
+end)
+
+H.test("checkhealth womni runs cleanly without errors", function()
+  local ok, err = pcall(function()
+    require("womni.health").check()
+  end)
+  H.assert_true(ok, "health check failed: " .. tostring(err))
+end)
+
+H.summary("test_status_triage")

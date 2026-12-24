@@ -1,0 +1,686 @@
+local config = require("womni.config")
+local providers = require("womni.providers")
+local store = require("womni.store")
+local util = require("womni.util")
+
+local M = {}
+
+local sidebar_win_fn = nil
+local sidebar_sync_fn = nil
+local placeholder_resume_fn = nil
+local win_closed_guard = false
+local partial_layout = {}
+
+function M.set_sidebar_callbacks(opts)
+  sidebar_win_fn = opts.is_sidebar_win
+  sidebar_sync_fn = opts.sync_tab
+end
+
+function M.set_placeholder_resume_fn(fn)
+  placeholder_resume_fn = fn
+end
+
+function M.is_sidebar_win(win)
+  if sidebar_win_fn and sidebar_win_fn(win) then
+    return true
+  end
+  if not win or not vim.api.nvim_win_is_valid(win) then
+    return false
+  end
+  local buf = vim.api.nvim_win_get_buf(win)
+  return vim.bo[buf].filetype == "womni_sidebar"
+end
+
+function M.is_floating_win(win)
+  if not win or not vim.api.nvim_win_is_valid(win) then
+    return false
+  end
+  local cfg = vim.api.nvim_win_get_config(win)
+  return cfg and cfg.relative and cfg.relative ~= ""
+end
+
+function M.main_windows(tabpage)
+  local tab = tabpage or vim.api.nvim_get_current_tabpage()
+  if not vim.api.nvim_tabpage_is_valid(tab) then
+    return {}
+  end
+  local wins = {}
+  for _, win in ipairs(vim.api.nvim_tabpage_list_wins(tab)) do
+    if not M.is_floating_win(win) and not M.is_sidebar_win(win) then
+      table.insert(wins, win)
+    end
+  end
+  return wins
+end
+
+function M.set_tab_tcd(tabpage, dir)
+  if not dir or dir == "" then
+    return
+  end
+  local prev_tab = vim.api.nvim_get_current_tabpage()
+  if tabpage and vim.api.nvim_tabpage_is_valid(tabpage) then
+    vim.api.nvim_set_current_tabpage(tabpage)
+  end
+  if util.dir_exists(dir) then
+    pcall(vim.cmd, "tcd " .. vim.fn.fnameescape(dir))
+  end
+  if prev_tab ~= tabpage and vim.api.nvim_tabpage_is_valid(prev_tab) then
+    vim.api.nvim_set_current_tabpage(prev_tab)
+  end
+end
+
+function M.get_or_create_placeholder(sess)
+  if sess.placeholder_bufnr and vim.api.nvim_buf_is_valid(sess.placeholder_bufnr) then
+    M.render_placeholder(sess)
+    return sess.placeholder_bufnr
+  end
+  local buf = vim.api.nvim_create_buf(false, true)
+  vim.bo[buf].buftype = "nofile"
+  vim.bo[buf].bufhidden = "hide"
+  vim.bo[buf].swapfile = false
+  vim.bo[buf].filetype = "womni_placeholder"
+  vim.b[buf].womni_session_id = sess.id
+  sess.placeholder_bufnr = buf
+  vim.keymap.set("n", "<CR>", function()
+    if placeholder_resume_fn then
+      local current = store.get_session(sess.id)
+      if current then
+        placeholder_resume_fn(current)
+      end
+    end
+  end, { buffer = buf, silent = true, desc = "Resume/reopen womni session" })
+  M.render_placeholder(sess)
+  return buf
+end
+
+function M.render_placeholder(sess)
+  local buf = sess.placeholder_bufnr
+  if not buf or not vim.api.nvim_buf_is_valid(buf) then
+    return
+  end
+  local meta = providers.provider_meta(sess.provider)
+  local title = sess.label or sess.term_title or meta.label
+  local lines = {
+    "",
+    string.format("  %s %s  (Stopped)", meta.icon, title),
+    string.format("  Provider: %s", meta.label),
+    string.format("  Directory: %s", util.short_dir(sess.cwd)),
+  }
+  if sess.provider == "shell" then
+    table.insert(lines, "  Action: Press <CR> to launch a fresh shell")
+  elseif sess.native_id and sess.native_id ~= "" then
+    table.insert(lines, string.format("  Resumable: yes (%s)", sess.native_id))
+    table.insert(lines, "  Action: Press <CR> to resume conversation")
+  else
+    table.insert(lines, "  Resumable: no native conversation ID saved")
+    table.insert(lines, "  Action: Press <CR> to start a new session")
+  end
+  if sess.last_exit_code and sess.last_exit_code ~= 0 then
+    table.insert(lines, "")
+    table.insert(lines, string.format("  Last exit code: %d", sess.last_exit_code))
+  end
+  if sess.last_error and sess.last_error ~= "" then
+    table.insert(lines, "  Last error:")
+    for _, eline in ipairs(vim.split(sess.last_error, "\n", { plain = true })) do
+      table.insert(lines, "    " .. eline)
+    end
+  end
+  table.insert(lines, "")
+  vim.bo[buf].modifiable = true
+  vim.api.nvim_buf_set_lines(buf, 0, -1, false, lines)
+  vim.bo[buf].modifiable = false
+end
+
+local function reset_main_win_opts(win)
+  if not win or not vim.api.nvim_win_is_valid(win) then
+    return
+  end
+  vim.wo[win].number = vim.go.number
+  vim.wo[win].relativenumber = vim.go.relativenumber
+  vim.wo[win].signcolumn = vim.go.signcolumn
+  vim.wo[win].wrap = vim.go.wrap
+  vim.wo[win].cursorline = vim.go.cursorline
+  vim.wo[win].spell = vim.go.spell
+  vim.wo[win].list = vim.go.list
+  vim.wo[win].winfixwidth = false
+end
+
+local function make_empty_scratch()
+  local buf = vim.api.nvim_create_buf(true, false)
+  vim.bo[buf].buftype = ""
+  vim.bo[buf].bufhidden = "hide"
+  return buf
+end
+
+local function describe_win(win)
+  if not win or not vim.api.nvim_win_is_valid(win) then
+    return { kind = "empty" }
+  end
+  local buf = vim.api.nvim_win_get_buf(win)
+  local sid = vim.b[buf].womni_session_id
+  if not sid then
+    local sess = store.get_session_by_bufnr(buf)
+    sid = sess and sess.id or nil
+  end
+  if sid then
+    return { kind = "session", session_id = sid }
+  end
+  local name = vim.api.nvim_buf_get_name(buf)
+  if name and name ~= "" and vim.bo[buf].buftype == "" then
+    return { kind = "file", path = name }
+  end
+  return { kind = "empty" }
+end
+
+local function strip_sidebar_from_layout(node)
+  if type(node) ~= "table" then
+    return nil
+  end
+  local kind = node[1]
+  if kind == "leaf" then
+    local win = node[2]
+    if not win or not vim.api.nvim_win_is_valid(win) then
+      return nil
+    end
+    if M.is_sidebar_win(win) or M.is_floating_win(win) then
+      return nil
+    end
+    local desc = describe_win(win)
+    local ok_cur, cursor = pcall(vim.api.nvim_win_get_cursor, win)
+    return {
+      type = "leaf",
+      pane = desc,
+      width = vim.api.nvim_win_get_width(win),
+      height = vim.api.nvim_win_get_height(win),
+      cursor = ok_cur and cursor or nil,
+    }
+  elseif kind == "row" or kind == "col" then
+    local children = {}
+    for _, child in ipairs(node[2] or {}) do
+      local stripped = strip_sidebar_from_layout(child)
+      if stripped then
+        table.insert(children, stripped)
+      end
+    end
+    if #children == 0 then
+      return nil
+    elseif #children == 1 then
+      return children[1]
+    else
+      local total_w, total_h = 0, 0
+      for _, ch in ipairs(children) do
+        local cw = ch.width or 0
+        local chh = ch.height or 0
+        if kind == "row" then
+          total_w = total_w + cw + 1
+          total_h = math.max(total_h, chh)
+        else
+          total_w = math.max(total_w, cw)
+          total_h = total_h + chh + 1
+        end
+      end
+      return {
+        type = kind,
+        children = children,
+        width = total_w,
+        height = total_h,
+      }
+    end
+  end
+  return nil
+end
+
+function M.snapshot_layout(space)
+  if not space or not space.tabpage or not vim.api.nvim_tabpage_is_valid(space.tabpage) then
+    return space and space.layout or nil
+  end
+  if partial_layout[space.id] then
+    -- Preserve full saved layout when the window was too small to restore every split
+    return space.layout
+  end
+  local tabnr = vim.api.nvim_tabpage_get_number(space.tabpage)
+  local raw = vim.fn.winlayout(tabnr)
+  local clean = strip_sidebar_from_layout(raw)
+  space.layout = clean
+  if space.last_win and vim.api.nvim_win_is_valid(space.last_win) and not M.is_sidebar_win(space.last_win) then
+    space.last_focused = describe_win(space.last_win)
+  end
+  return clean
+end
+
+function M.snapshot_all()
+  for _, sp in ipairs(store.state.spaces) do
+    if sp.tabpage and vim.api.nvim_tabpage_is_valid(sp.tabpage) then
+      M.snapshot_layout(sp)
+    end
+  end
+end
+
+local function buf_for_pane_desc(pane)
+  if not pane or pane.kind == "empty" then
+    return make_empty_scratch()
+  elseif pane.kind == "session" then
+    local sess = store.get_session(pane.session_id)
+    if sess then
+      if sess.bufnr and vim.api.nvim_buf_is_valid(sess.bufnr) then
+        return sess.bufnr
+      end
+      return M.get_or_create_placeholder(sess)
+    end
+    return make_empty_scratch()
+  elseif pane.kind == "file" and pane.path and pane.path ~= "" then
+    local buf = vim.fn.bufadd(pane.path)
+    pcall(vim.fn.bufload, buf)
+    return buf
+  end
+  return make_empty_scratch()
+end
+
+local function matches_desc(pane, target)
+  if not pane or not target or pane.kind ~= target.kind then
+    return false
+  end
+  if pane.kind == "session" then
+    return pane.session_id == target.session_id
+  elseif pane.kind == "file" then
+    return pane.path == target.path
+  end
+  return false
+end
+
+local function apply_layout_node(node, target_win, last_focused, state_out)
+  if not node then
+    return true
+  end
+  if node.type == "leaf" then
+    local buf = buf_for_pane_desc(node.pane)
+    if vim.api.nvim_win_is_valid(target_win) then
+      vim.api.nvim_win_set_buf(target_win, buf)
+      if node.cursor and type(node.cursor) == "table" and node.cursor[1] then
+        local max_row = math.max(1, vim.api.nvim_buf_line_count(buf))
+        local row = math.min(node.cursor[1], max_row)
+        local col = node.cursor[2] or 0
+        pcall(vim.api.nvim_win_set_cursor, target_win, { row, col })
+      end
+      if matches_desc(node.pane, last_focused) then
+        state_out.focus_win = target_win
+      end
+    end
+    return true
+  end
+  local children = node.children or {}
+  if #children == 0 then
+    return true
+  end
+  local is_row = (node.type == "row")
+  local split_dir = is_row and "right" or "below"
+  local wins = { target_win }
+  for i = 2, #children do
+    local placeholder_buf = make_empty_scratch()
+    local ok, new_win = pcall(vim.api.nvim_open_win, placeholder_buf, false, {
+      split = split_dir,
+      win = wins[i - 1],
+    })
+    if not ok or not new_win then
+      break
+    end
+    reset_main_win_opts(new_win)
+    table.insert(wins, new_win)
+  end
+  local complete = (#wins == #children)
+  local get_dim = is_row and vim.api.nvim_win_get_width or vim.api.nvim_win_get_height
+  local set_dim = is_row and vim.api.nvim_win_set_width or vim.api.nvim_win_set_height
+  local dim_key = is_row and "width" or "height"
+  local total = 0
+  for _, w in ipairs(wins) do
+    if vim.api.nvim_win_is_valid(w) then
+      total = total + get_dim(w)
+    end
+  end
+  local saved_total = node[dim_key]
+  for i, w in ipairs(wins) do
+    local child = children[i]
+    if i < #wins and saved_total and saved_total > 0 and child[dim_key] and child[dim_key] > 0 then
+      local target_sz = math.max(1, math.floor(total * child[dim_key] / saved_total))
+      pcall(set_dim, w, target_sz)
+    end
+    if not apply_layout_node(child, w, last_focused, state_out) then
+      complete = false
+    end
+  end
+  return complete
+end
+
+function M.restore_layout(space)
+  if not space or not space.tabpage or not vim.api.nvim_tabpage_is_valid(space.tabpage) then
+    return
+  end
+  if not space.layout then
+    partial_layout[space.id] = nil
+    return
+  end
+  local mains = M.main_windows(space.tabpage)
+  if #mains == 0 then
+    return
+  end
+  local root_win = mains[1]
+  -- Close extra main windows before recreating layout
+  for i = 2, #mains do
+    if vim.api.nvim_win_is_valid(mains[i]) then
+      pcall(vim.api.nvim_win_close, mains[i], true)
+    end
+  end
+  local state_out = { focus_win = nil }
+  local complete = apply_layout_node(space.layout, root_win, space.last_focused, state_out)
+  partial_layout[space.id] = (not complete) or nil
+  if not complete then
+    vim.notify("womni: some panes in " .. space.name .. " need a larger window; full layout preserved", vim.log.levels.WARN)
+  end
+  if state_out.focus_win and vim.api.nvim_win_is_valid(state_out.focus_win) then
+    vim.api.nvim_set_current_win(state_out.focus_win)
+    space.last_win = state_out.focus_win
+  else
+    local after = M.main_windows(space.tabpage)
+    if after[1] and vim.api.nvim_win_is_valid(after[1]) then
+      vim.api.nvim_set_current_win(after[1])
+      space.last_win = after[1]
+    end
+  end
+end
+
+local function strip_session_node(node, session_id)
+  if type(node) ~= "table" then
+    return nil
+  end
+  if node.type == "leaf" then
+    if node.pane and node.pane.kind == "session" and node.pane.session_id == session_id then
+      return nil
+    end
+    return node
+  elseif node.type == "row" or node.type == "col" then
+    local kept = {}
+    for _, ch in ipairs(node.children or {}) do
+      local c = strip_session_node(ch, session_id)
+      if c then
+        table.insert(kept, c)
+      end
+    end
+    if #kept == 0 then
+      return nil
+    elseif #kept == 1 then
+      return kept[1]
+    else
+      return { type = node.type, children = kept }
+    end
+  end
+  return node
+end
+
+function M.remove_session_from_layout(space, session_id)
+  if not space or not session_id then
+    return
+  end
+  if space.layout then
+    space.layout = strip_session_node(space.layout, session_id)
+  end
+  if space.last_focused and space.last_focused.kind == "session" and space.last_focused.session_id == session_id then
+    space.last_focused = nil
+  end
+end
+
+local function can_reuse_current_empty_tab()
+  local cur_tab = vim.api.nvim_get_current_tabpage()
+  if store.get_space_by_tabpage(cur_tab) ~= nil then
+    return false
+  end
+  if #vim.api.nvim_list_tabpages() ~= 1 then
+    return false
+  end
+  local mains = M.main_windows(cur_tab)
+  if #mains ~= 1 then
+    return false
+  end
+  local buf = vim.api.nvim_win_get_buf(mains[1])
+  local name = vim.api.nvim_buf_get_name(buf)
+  local modified = vim.bo[buf].modified
+  local lines = vim.api.nvim_buf_get_lines(buf, 0, 2, false)
+  local empty_content = (#lines == 0) or (#lines == 1 and lines[1] == "")
+  return name == "" and not modified and empty_content and vim.bo[buf].buftype == ""
+end
+
+function M.ensure_tabpage(space, opts)
+  opts = opts or {}
+  if space.tabpage and vim.api.nvim_tabpage_is_valid(space.tabpage) then
+    return space.tabpage, false
+  end
+  local created = false
+  local tab
+  if opts.reuse_current then
+    tab = vim.api.nvim_get_current_tabpage()
+  else
+    vim.cmd("tabnew")
+    tab = vim.api.nvim_get_current_tabpage()
+    created = true
+  end
+  space.tabpage = tab
+  vim.t[tab].womni_space_id = space.id
+  M.set_tab_tcd(tab, space.dir)
+  if space.layout then
+    M.restore_layout(space)
+  end
+  local mains = M.main_windows(tab)
+  if mains[1] and (not space.last_win or not vim.api.nvim_win_is_valid(space.last_win)) then
+    space.last_win = mains[1]
+  end
+  if sidebar_sync_fn then
+    sidebar_sync_fn(tab)
+  end
+  return tab, created
+end
+
+function M.create_space(name, dir)
+  local clean_dir = util.normalize_dir(dir)
+  local reuse = can_reuse_current_empty_tab()
+  local space = store.add_space({
+    name = (name and name ~= "") and name or vim.fs.basename(clean_dir),
+    dir = clean_dir,
+  })
+  M.ensure_tabpage(space, { reuse_current = reuse })
+  store.state.active_space_id = space.id
+  store.save()
+  store.notify()
+  return space
+end
+
+function M.switch_space(space_id, opts)
+  opts = opts or {}
+  local space = store.get_space(space_id)
+  if not space then
+    return nil, "space not found"
+  end
+  local prev = store.get_active_space()
+  if prev and prev.id ~= space.id then
+    M.snapshot_layout(prev)
+  end
+  local reuse = (not space.tabpage or not vim.api.nvim_tabpage_is_valid(space.tabpage)) and can_reuse_current_empty_tab()
+  local tab = M.ensure_tabpage(space, { reuse_current = reuse })
+  vim.api.nvim_set_current_tabpage(tab)
+  store.state.active_space_id = space.id
+  if sidebar_sync_fn then
+    sidebar_sync_fn(tab)
+  end
+  if opts.focus_last ~= false then
+    if space.last_win and vim.api.nvim_win_is_valid(space.last_win) and not M.is_sidebar_win(space.last_win) then
+      vim.api.nvim_set_current_win(space.last_win)
+    else
+      local mains = M.main_windows(tab)
+      if mains[1] and vim.api.nvim_win_is_valid(mains[1]) then
+        vim.api.nvim_set_current_win(mains[1])
+        space.last_win = mains[1]
+      end
+    end
+  end
+  store.save()
+  store.notify()
+  return space, nil
+end
+
+function M.find_win_with_buf(tabpage, bufnr)
+  if not bufnr or not vim.api.nvim_buf_is_valid(bufnr) then
+    return nil
+  end
+  for _, win in ipairs(M.main_windows(tabpage)) do
+    if vim.api.nvim_win_get_buf(win) == bufnr then
+      return win
+    end
+  end
+  return nil
+end
+
+local function is_replaceable_buf(buf)
+  if not buf or not vim.api.nvim_buf_is_valid(buf) then
+    return false
+  end
+  local ft = vim.bo[buf].filetype
+  if ft == "womni_placeholder" then
+    return true
+  end
+  local name = vim.api.nvim_buf_get_name(buf)
+  local modified = vim.bo[buf].modified
+  local lines = vim.api.nvim_buf_get_lines(buf, 0, 2, false)
+  local empty_content = (#lines == 0) or (#lines == 1 and lines[1] == "")
+  return name == "" and not modified and empty_content and vim.bo[buf].buftype == ""
+end
+
+-- Guarantees buffer opens/focuses in the Space's main area, NEVER replacing the sidebar.
+function M.open_in_main_area(space, bufnr, opts)
+  opts = opts or {}
+  local tab = M.ensure_tabpage(space)
+  if vim.api.nvim_get_current_tabpage() ~= tab then
+    vim.api.nvim_set_current_tabpage(tab)
+  end
+  if sidebar_sync_fn then
+    sidebar_sync_fn(tab)
+  end
+
+  local existing = M.find_win_with_buf(tab, bufnr)
+  if existing then
+    vim.api.nvim_set_current_win(existing)
+    space.last_win = existing
+    return existing
+  end
+
+  local mains = M.main_windows(tab)
+  if #mains == 0 then
+    vim.cmd("rightbelow vsplit")
+    local w = vim.api.nvim_get_current_win()
+    vim.api.nvim_win_set_buf(w, bufnr)
+    reset_main_win_opts(w)
+    space.last_win = w
+    return w
+  end
+
+  local anchor = (space.last_win and vim.api.nvim_win_is_valid(space.last_win) and not M.is_sidebar_win(space.last_win))
+    and space.last_win
+    or mains[1]
+
+  if opts.reuse_placeholder_bufnr then
+    local pw = M.find_win_with_buf(tab, opts.reuse_placeholder_bufnr)
+    if pw then
+      vim.api.nvim_win_set_buf(pw, bufnr)
+      vim.api.nvim_set_current_win(pw)
+      space.last_win = pw
+      return pw
+    end
+  end
+
+  if not opts.force_split and is_replaceable_buf(vim.api.nvim_win_get_buf(anchor)) then
+    vim.api.nvim_win_set_buf(anchor, bufnr)
+    vim.api.nvim_set_current_win(anchor)
+    space.last_win = anchor
+    return anchor
+  end
+
+  vim.api.nvim_set_current_win(anchor)
+  vim.cmd(opts.split_cmd or "rightbelow vsplit")
+  local new_win = vim.api.nvim_get_current_win()
+  vim.api.nvim_win_set_buf(new_win, bufnr)
+  space.last_win = new_win
+  return new_win
+end
+
+function M.on_win_enter()
+  local win = vim.api.nvim_get_current_win()
+  if M.is_floating_win(win) or M.is_sidebar_win(win) then
+    return
+  end
+  local sp = store.get_space_by_tabpage(vim.api.nvim_get_current_tabpage())
+  if sp then
+    sp.last_win = win
+    sp.last_focused = describe_win(win)
+  end
+end
+
+function M.on_win_closed(closed_win_str)
+  if win_closed_guard then
+    return
+  end
+  local closed_win = tonumber(closed_win_str)
+  if not closed_win then
+    return
+  end
+  local tab = vim.api.nvim_win_is_valid(closed_win)
+    and vim.api.nvim_win_get_tabpage(closed_win)
+    or vim.api.nvim_get_current_tabpage()
+  if not vim.api.nvim_tabpage_is_valid(tab) then
+    return
+  end
+  local remaining = {}
+  local has_sidebar = false
+  local sb_win = nil
+  for _, w in ipairs(vim.api.nvim_tabpage_list_wins(tab)) do
+    if w ~= closed_win and not M.is_floating_win(w) then
+      if M.is_sidebar_win(w) then
+        has_sidebar = true
+        sb_win = sb_win or w
+      else
+        table.insert(remaining, w)
+      end
+    end
+  end
+  if has_sidebar and #remaining == 0 then
+    win_closed_guard = true
+    local ok, err = pcall(function()
+      if not sb_win or not vim.api.nvim_win_is_valid(sb_win) then
+        return
+      end
+      -- During :tabclose the window/tab is already tearing down; skip split silently
+      local set_ok = pcall(vim.api.nvim_set_current_win, sb_win)
+      if not set_ok then
+        return
+      end
+      vim.cmd("rightbelow vsplit")
+      local new_win = vim.api.nvim_get_current_win()
+      local buf = make_empty_scratch()
+      vim.api.nvim_win_set_buf(new_win, buf)
+      reset_main_win_opts(new_win)
+      local width = store.state.sidebar_width or config.get().sidebar_width
+      if vim.api.nvim_win_is_valid(sb_win) then
+        pcall(vim.api.nvim_win_set_width, sb_win, width)
+      end
+      local sp = store.get_space_by_tabpage(tab)
+      if sp then
+        sp.last_win = new_win
+      end
+    end)
+    win_closed_guard = false
+    if not ok then
+      local msg = tostring(err)
+      if not msg:find("Invalid window id", 1, true) and not msg:find("E242", 1, true) then
+        vim.notify("womni WinClosed guard error: " .. msg, vim.log.levels.WARN)
+      end
+    end
+  end
+end
+
+return M

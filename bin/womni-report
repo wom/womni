@@ -1,0 +1,183 @@
+#!/usr/bin/env python3
+"""Shared hook reporter for womni (Codex, Copilot, and agy).
+
+Always prints `{}` on stdout and exits 0, including on unmanaged runs or errors,
+because agy parses hook stdout strictly as protojson and Copilot denies preToolUse
+calls on non-zero exit codes.
+"""
+
+import argparse
+import json
+import os
+import re
+import sys
+import time
+import uuid
+
+_VALID_RUN_ID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+_CODEX_LIFECYCLE_EVENTS = {
+    "SessionStart",
+    "UserPromptSubmit",
+    "PreToolUse",
+    "PermissionRequest",
+    "PostToolUse",
+    "PostToolUseFailure",
+    "Interrupt",
+    "Stop",
+    "SessionEnd",
+}
+
+
+def _first_nonempty(data, *keys):
+    for key in keys:
+        val = data.get(key)
+        if val is not None and val != "":
+            return val
+    return None
+
+
+def _normalize_event(provider, data):
+    raw_event = _first_nonempty(
+        data,
+        "hook_event_name",
+        "hookEventName",
+        "event",
+        "event_name",
+        "eventName",
+        "type",
+    )
+    if not raw_event:
+        return None
+    return str(raw_event)
+
+
+def _passes_codex_guard(data, event_name):
+    thread_id = os.environ.get("CODEX_THREAD_ID", "")
+    session_id = _first_nonempty(data, "session_id", "sessionId") or ""
+    if thread_id and session_id and str(session_id) != thread_id:
+        return False
+    transcript_path = _first_nonempty(data, "transcript_path", "transcriptPath")
+    if event_name in _CODEX_LIFECYCLE_EVENTS and not transcript_path:
+        return False
+    if transcript_path and "subagents" in str(transcript_path).replace("\\", "/").split("/"):
+        return False
+    return True
+
+
+def _passes_subagent_guard(provider, data, event_name):
+    if provider == "codex":
+        return _passes_codex_guard(data, event_name)
+    if provider == "copilot":
+        if _first_nonempty(data, "agentId", "agent_id", "parentAgentId", "parent_agent_id"):
+            return False
+    if provider == "agy":
+        native_id = _first_nonempty(data, "conversationId", "conversation_id", "session_id", "sessionId")
+        root_id = _first_nonempty(data, "rootConversationId", "root_conversation_id")
+        if root_id and native_id and str(root_id) != str(native_id):
+            return False
+    return True
+
+
+def _build_record(provider, run_id, data, event_name):
+    native_id = _first_nonempty(data, "session_id", "sessionId", "conversationId", "conversation_id")
+    turn_id = _first_nonempty(data, "turn_id", "turnId", "invocationId", "invocation_id")
+    request_id = _first_nonempty(
+        data,
+        "request_id",
+        "requestId",
+        "tool_use_id",
+        "toolUseId",
+        "permission_request_id",
+    )
+    tool_name = _first_nonempty(data, "tool_name", "toolName")
+    notification_type = _first_nonempty(data, "notification_type", "notificationType")
+    termination_reason = _first_nonempty(data, "terminationReason", "termination_reason")
+    fully_idle = data.get("fullyIdle")
+    if fully_idle is None:
+        fully_idle = data.get("fully_idle")
+    cwd = _first_nonempty(data, "cwd")
+
+    # Never persist prompt text, tool inputs, or tool outputs.
+    rec = {
+        "event_id": uuid.uuid4().hex,
+        "provider": provider,
+        "run_id": run_id,
+        "event": event_name,
+        "ts": time.time(),
+    }
+    if native_id is not None:
+        rec["native_id"] = str(native_id)
+    if turn_id is not None:
+        rec["turn_id"] = str(turn_id)
+    if request_id is not None:
+        rec["request_id"] = str(request_id)
+    if tool_name is not None:
+        rec["tool_name"] = str(tool_name)
+    if notification_type is not None:
+        rec["notification_type"] = str(notification_type)
+    if termination_reason is not None:
+        rec["termination_reason"] = str(termination_reason)
+    if isinstance(fully_idle, bool):
+        rec["fully_idle"] = fully_idle
+    if cwd is not None:
+        rec["cwd"] = str(cwd)
+    return rec
+
+
+def _append_jsonl(path, rec):
+    parent = os.path.dirname(path)
+    if parent:
+        os.makedirs(parent, mode=0o700, exist_ok=True)
+    line = (json.dumps(rec, separators=(",", ":"), ensure_ascii=False) + "\n").encode("utf-8")
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+    try:
+        os.write(fd, line)
+    finally:
+        os.close(fd)
+
+
+def main():
+    parser = argparse.ArgumentParser(add_help=False)
+    parser.add_argument("--provider", default="")
+    parser.add_argument("--event", default="")
+    args, _ = parser.parse_known_args()
+
+    run_id = os.environ.get("WOMNI_RUN_ID", "").strip()
+    journal_dir = os.environ.get("WOMNI_JOURNAL_DIR", "").strip()
+    if not run_id or not journal_dir:
+        return
+    if run_id in (".", "..") or not _VALID_RUN_ID_RE.match(run_id):
+        return
+
+    provider = (args.provider or os.environ.get("WOMNI_PROVIDER", "") or "generic").strip().lower()
+
+    raw = sys.stdin.read()
+    data = {}
+    if raw and raw.strip():
+        parsed = json.loads(raw)
+        if isinstance(parsed, dict):
+            data = parsed
+
+    event_name = (args.event.strip() or _normalize_event(provider, data) or "")
+    if not event_name:
+        return
+
+    if not _passes_subagent_guard(provider, data, event_name):
+        return
+
+    rec = _build_record(provider, run_id, data, event_name)
+    out_path = os.path.join(journal_dir, f"{run_id}.jsonl")
+    _append_jsonl(out_path, rec)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception:
+        pass
+    try:
+        sys.stdout.write("{}\n")
+        sys.stdout.flush()
+    except Exception:
+        pass
+    sys.exit(0)

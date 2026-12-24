@@ -1,0 +1,89 @@
+local status = require("womni.status")
+local store = require("womni.store")
+local util = require("womni.util")
+
+local M = {}
+
+M.name = "codex"
+M.is_agent = true
+
+function M.launch_cmd(opts)
+  local base = (opts and opts.cmd) or { "codex" }
+  return vim.deepcopy(base)
+end
+
+function M.resume_cmd(native_id, opts)
+  if not native_id or native_id == "" then
+    return nil, "no native conversation ID saved"
+  end
+  local base = (opts and opts.cmd) or { "codex" }
+  local cmd = vim.deepcopy(base)
+  table.insert(cmd, "resume")
+  table.insert(cmd, tostring(native_id))
+  return cmd, nil
+end
+
+function M.apply_event(sess, ev)
+  local ev_name = tostring(ev.event or "")
+  local ts = tonumber(ev.ts) or util.now()
+  local changed = false
+
+  if ev.native_id and ev.native_id ~= "" then
+    if not sess.native_id or sess.native_id == "" or ev_name == "SessionStart" then
+      if sess.native_id ~= ev.native_id then
+        sess.native_id = ev.native_id
+        changed = true
+      end
+    end
+  end
+  if ev.turn_id and ev.turn_id ~= "" then
+    sess.last_turn_id = ev.turn_id
+  end
+
+  if ev_name == "SessionStart" then
+    if sess.status == "unknown" or sess.status == "stopped" then
+      status.transition(sess, "idle", { ts = ts })
+      changed = true
+    end
+  elseif ev_name == "UserPromptSubmit" or ev_name == "PreToolUse" then
+    sess.active_request_id = nil
+    status.transition(sess, "working", { ts = ts })
+    changed = true
+  elseif ev_name == "PermissionRequest" then
+    sess.active_request_id = ev.request_id
+    local reason = ev.tool_name and ("approve " .. ev.tool_name) or "permission required"
+    status.transition(sess, "needs_you", { ts = ts, reason = reason, source = "hook" })
+    changed = true
+  elseif ev_name == "PostToolUse" then
+    -- Tool completed after approval/execution; back to working until Stop
+    if sess.status == "needs_you" then
+      sess.active_request_id = nil
+      status.transition(sess, "working", { ts = ts })
+      changed = true
+    end
+  elseif ev_name == "Interrupt" then
+    sess.active_request_id = nil
+    status.transition(sess, "idle", { ts = ts })
+    changed = true
+  elseif ev_name == "Stop" then
+    sess.active_request_id = nil
+    status.transition(sess, "done", { ts = ts })
+    changed = true
+  elseif ev_name == "SessionEnd" then
+    sess.active_request_id = nil
+    status.transition(sess, "idle", { ts = ts })
+    changed = true
+  end
+
+  if changed then
+    sess.updated_at = ts
+    store.notify()
+  end
+  return changed
+end
+
+function M.apply_title(_sess, _title)
+  return false
+end
+
+return M

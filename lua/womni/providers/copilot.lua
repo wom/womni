@@ -1,0 +1,311 @@
+local config = require("womni.config")
+local status = require("womni.status")
+local store = require("womni.store")
+local util = require("womni.util")
+
+local M = {}
+
+M.name = "copilot"
+M.is_agent = true
+
+local watches = {} -- session_id -> { handle, path, native_id, offset }
+
+function M.launch_cmd(opts)
+  local base = (opts and opts.cmd) or { "copilot" }
+  return vim.deepcopy(base)
+end
+
+function M.resume_cmd(native_id, opts)
+  if not native_id or native_id == "" then
+    return nil, "no native conversation ID saved"
+  end
+  local base = (opts and opts.cmd) or { "copilot" }
+  local cmd = vim.deepcopy(base)
+  table.insert(cmd, "--resume=" .. tostring(native_id))
+  return cmd, nil
+end
+
+function M.events_path(native_id)
+  return vim.fs.joinpath(config.get().copilot_state_dir, tostring(native_id), "events.jsonl")
+end
+
+local function apply_state_event(sess, ev)
+  local ev_type = tostring(ev.type or ev.event or "")
+  local ts = tonumber(ev.ts) or util.now()
+  local changed = false
+
+  if ev_type == "permission.requested" then
+    local reason = (ev.data and ev.data.toolName and ("approve " .. ev.data.toolName)) or "permission required"
+    local req_id = (ev.data and ev.data.requestId) or ev.request_id or "_default"
+    sess.pending_requests = sess.pending_requests or {}
+    sess.pending_requests[req_id] = ts
+    local oldest_ts = ts
+    for _, p_ts in pairs(sess.pending_requests) do
+      if p_ts < oldest_ts then
+        oldest_ts = p_ts
+      end
+    end
+    sess.active_request_id = (ev.data and ev.data.requestId) or ev.request_id
+    status.transition(sess, "needs_you", { ts = oldest_ts, reason = reason, source = "copilot_events" })
+    sess.needs_you_since = oldest_ts
+    changed = true
+  elseif ev_type == "permission.completed" then
+    local req_id = (ev.data and ev.data.requestId) or ev.request_id
+    if sess.pending_requests then
+      if req_id then
+        sess.pending_requests[req_id] = nil
+      else
+        sess.pending_requests = {}
+      end
+      local oldest_ts = nil
+      for _, p_ts in pairs(sess.pending_requests) do
+        if not oldest_ts or p_ts < oldest_ts then
+          oldest_ts = p_ts
+        end
+      end
+      if oldest_ts then
+        -- Another permission request is still pending; stay Needs you at its timestamp
+        sess.needs_you_since = oldest_ts
+        changed = true
+      else
+        sess.pending_requests = nil
+        sess.active_request_id = nil
+        if sess.status == "needs_you" then
+          status.transition(sess, "working", { ts = ts })
+          changed = true
+        end
+      end
+    else
+      sess.active_request_id = nil
+      if sess.status == "needs_you" then
+        status.transition(sess, "working", { ts = ts })
+        changed = true
+      end
+    end
+  elseif ev_type == "assistant.turn_start" then
+    sess.pending_requests = nil
+    sess.active_request_id = nil
+    status.transition(sess, "working", { ts = ts })
+    changed = true
+  elseif ev_type == "assistant.turn_end" or ev_type == "session.task_complete" then
+    sess.pending_requests = nil
+    sess.active_request_id = nil
+    status.transition(sess, "done", { ts = ts })
+    changed = true
+  elseif ev_type == "session.shutdown" then
+    sess.pending_requests = nil
+    sess.active_request_id = nil
+    status.transition(sess, "idle", { ts = ts })
+    changed = true
+  end
+
+  if changed then
+    sess.updated_at = ts
+    store.notify()
+  end
+  return changed
+end
+
+function M.poll_events(sess)
+  if not sess or not sess.native_id or sess.native_id == "" then
+    return 0
+  end
+  local path = M.events_path(sess.native_id)
+  local w = watches[sess.id]
+  if not w or w.path ~= path then
+    w = {
+      handle = w and w.handle or nil,
+      path = path,
+      native_id = sess.native_id,
+      offset = 0,
+    }
+    watches[sess.id] = w
+  end
+
+  local fd = vim.uv.fs_open(path, "r", tonumber("600", 8))
+  if not fd then
+    return 0
+  end
+  local stat = vim.uv.fs_fstat(fd)
+  local size = stat and stat.size or 0
+  if size < w.offset then
+    w.offset = 0
+  end
+  if size == w.offset then
+    vim.uv.fs_close(fd)
+    return 0
+  end
+  local data = vim.uv.fs_read(fd, size - w.offset, w.offset)
+  vim.uv.fs_close(fd)
+  if not data then
+    return 0
+  end
+  local last_nl = data:match(".*()\n")
+  if not last_nl then
+    return 0
+  end
+  w.offset = w.offset + last_nl
+  local chunk = data:sub(1, last_nl)
+
+  local applied = 0
+  for _, line in ipairs(vim.split(chunk, "\n", { plain = true })) do
+    if line ~= "" then
+      local ok, ev = pcall(vim.json.decode, line)
+      if ok and type(ev) == "table" then
+        if apply_state_event(sess, ev) then
+          applied = applied + 1
+        end
+      end
+    end
+  end
+  return applied
+end
+
+function M.stop_watch(session_id)
+  local w = watches[session_id]
+  if not w then
+    return
+  end
+  if w.handle then
+    pcall(function()
+      w.handle:stop()
+      w.handle:close()
+    end)
+  end
+  watches[session_id] = nil
+end
+
+function M.stop_all_watches()
+  for sid in pairs(watches) do
+    M.stop_watch(sid)
+  end
+end
+
+function M.watch_session(sess, opts)
+  opts = opts or {}
+  if not sess or not sess.native_id or sess.native_id == "" then
+    return false
+  end
+  local path = M.events_path(sess.native_id)
+  local existing = watches[sess.id]
+  if existing and existing.path == path and existing.handle then
+    return true
+  end
+  M.stop_watch(sess.id)
+
+  local dir = vim.fs.dirname(path)
+  if not util.dir_exists(dir) then
+    return false
+  end
+
+  local initial_offset = 0
+  if opts.seek_eof then
+    local stat = vim.uv.fs_stat(path)
+    if stat and stat.size then
+      initial_offset = stat.size
+    end
+  end
+
+  local handle = vim.uv.new_fs_event()
+  if not handle then
+    return false
+  end
+  local entry = { handle = handle, path = path, native_id = sess.native_id, offset = initial_offset }
+  watches[sess.id] = entry
+
+  local ok = pcall(handle.start, handle, dir, {}, function(err, filename)
+    if err then
+      return
+    end
+    if not filename or filename == "events.jsonl" then
+      vim.schedule(function()
+        local current = store.get_session(sess.id)
+        if current and current.status ~= "stopped" and current.native_id == entry.native_id then
+          M.poll_events(current)
+        end
+      end)
+    end
+  end)
+  if not ok then
+    M.stop_watch(sess.id)
+    return false
+  end
+  if not opts.seek_eof then
+    M.poll_events(sess)
+  end
+  return true
+end
+
+function M.watched_native_id(session_id)
+  local w = watches[session_id]
+  return w and w.native_id or nil
+end
+
+function M.apply_event(sess, ev)
+  local ev_name = tostring(ev.event or "")
+  local ts = tonumber(ev.ts) or util.now()
+  local changed = false
+
+  local lower = ev_name:lower()
+  if ev.native_id and ev.native_id ~= "" and sess.native_id ~= ev.native_id then
+    sess.native_id = ev.native_id
+    changed = true
+    -- Switch events.jsonl watcher when Copilot switches conversations (seek EOF on SessionStart)
+    M.watch_session(sess, { seek_eof = (lower == "sessionstart") })
+  elseif sess.native_id and (not watches[sess.id] or not watches[sess.id].handle) then
+    M.watch_session(sess, { seek_eof = (lower == "sessionstart") })
+  end
+  if lower == "sessionstart" then
+    if sess.status == "unknown" or sess.status == "stopped" then
+      status.transition(sess, "idle", { ts = ts })
+      changed = true
+    end
+  elseif lower == "userpromptsubmit" or lower == "pretooluse" then
+    if lower == "userpromptsubmit" then
+      sess.pending_requests = nil
+    end
+    sess.active_request_id = nil
+    status.transition(sess, "working", { ts = ts })
+    changed = true
+  elseif lower == "posttooluse" or lower == "posttoolusefailure" then
+    if sess.status == "needs_you" then
+      sess.active_request_id = nil
+      status.transition(sess, "working", { ts = ts })
+      changed = true
+    end
+  elseif lower == "permissionrequest" then
+    sess.active_request_id = ev.request_id
+    local reason = ev.tool_name and ("approve " .. ev.tool_name) or "permission required"
+    status.transition(sess, "needs_you", { ts = ts, reason = reason, source = "hook" })
+    changed = true
+  elseif lower == "notification" then
+    local ntype = tostring(ev.notification_type or ""):lower()
+    if ntype == "permission_prompt" or ntype == "elicitation_dialog" then
+      local reason = ntype == "elicitation_dialog" and "input needed" or "permission required"
+      status.transition(sess, "needs_you", { ts = ts, reason = reason, source = "hook" })
+      changed = true
+    end
+  elseif lower == "stop" or lower == "agentstop" then
+    sess.pending_requests = nil
+    sess.active_request_id = nil
+    status.transition(sess, "done", { ts = ts })
+    changed = true
+  elseif lower == "sessionend" then
+    sess.pending_requests = nil
+    sess.active_request_id = nil
+    status.transition(sess, "idle", { ts = ts })
+    changed = true
+  end
+
+  if changed then
+    sess.updated_at = ts
+    store.notify()
+  end
+  return changed
+end
+
+function M.apply_title(_sess, _title)
+  return false
+end
+
+return M

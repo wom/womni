@@ -1,0 +1,365 @@
+local H = require("tests.helpers")
+local journal = require("womni.journal")
+local review = require("womni.review")
+local sidebar = require("womni.sidebar")
+local spaces = require("womni.spaces")
+local store = require("womni.store")
+local terminal = require("womni.terminal")
+local util = require("womni.util")
+
+local env = H.new_temp_env()
+local ctx = H.setup_fresh_womni(env)
+
+H.test("casual nvim <file> launch does not trigger auto audit", function()
+  H.assert_false(review.should_auto_audit(), "auto_open_on_empty defaults to false")
+end)
+
+H.test("weekend detach/reconnect preserves process, unread Done, pending Needs you, and scrollback", function()
+  local sp = spaces.create_space("work", env.space_a)
+  local s_done = terminal.start_session({ space = sp, provider = "codex", cwd = env.space_a })
+  local s_need = terminal.start_session({ space = sp, provider = "agy", cwd = env.space_a })
+
+  -- Simulate weekend passing: client detached, Neovim closed/reopened
+  ctx.mock_server.sessions[s_done.tmux_session].scrollback = "weekend output line\n"
+  ctx.mock_server.sessions[s_need.tmux_session].pane_title = "1 needs you · approve edit"
+  util.atomic_write_file(
+    journal.journal_path(s_done.run_id),
+    vim.json.encode({ event_id = "wk1", provider = "codex", run_id = s_done.run_id, event = "Stop", ts = ctx.mock_server.sessions[s_done.tmux_session].created + 3600 }) .. "\n"
+  )
+  ctx.advance_clock(3 * 86400) -- 3 days later (Monday)
+  store.save()
+
+  -- Simulate fresh Neovim restart loading saved state while tmux server kept running
+  local saved_server = ctx.mock_server
+  local sep = require("womni.tmux").field_separator()
+  ctx = H.setup_fresh_womni(env)
+  ctx.mock_server = saved_server
+  require("womni.tmux").set_runner(function(argv)
+    local function flag_val(flag)
+      for idx = 1, #argv - 1 do
+        if argv[idx] == flag then
+          return argv[idx + 1]
+        end
+      end
+      return nil
+    end
+    local function strip_eq(t)
+      if type(t) ~= "string" then return t end
+      if t:sub(1, 1) == "=" then t = t:sub(2) end
+      if t:sub(-1) == ":" then t = t:sub(1, -2) end
+      return t
+    end
+    for _, a in ipairs(argv) do
+      if a == "list-sessions" then
+        local lines = {}
+        for _, s in pairs(saved_server.sessions) do
+          table.insert(lines, table.concat({
+            s.name, tostring(s.created), tostring(s.attached),
+            s.pane_dead and "1" or "0", s.pane_dead and tostring(s.pane_dead_status) or "",
+            s.opts["@womni_owner"] or "", s.opts["@womni_session_id"] or "",
+            s.opts["@womni_space_id"] or "", s.opts["@womni_run_id"] or "",
+            s.opts["@womni_provider"] or "", s.opts["@womni_cwd"] or "",
+            s.pane_current_path, (s.pane_title or ""):gsub("\t", " "),
+          }, sep))
+        end
+        return { code = 0, stdout = table.concat(lines, "\n") .. "\n", stderr = "" }
+      elseif a == "capture-pane" then
+        local target = strip_eq(flag_val("-t"))
+        local s = saved_server.sessions[target]
+        return { code = 0, stdout = s and s.scrollback or "", stderr = "" }
+      end
+    end
+    return { code = 0, stdout = "", stderr = "" }
+  end)
+
+  local res, err = review.audit()
+  H.assert_true(res ~= nil, err)
+  H.assert_eq(res.matched_count, 2, "both sessions matched on Monday")
+  H.assert_true(journal.is_running(), "journal watcher started on audit with live sessions")
+  local reloaded_done = store.get_session(s_done.id)
+  local reloaded_need = store.get_session(s_need.id)
+  H.assert_eq(reloaded_done.status, "done", "unread Done preserved across weekend")
+  H.assert_eq(reloaded_need.status, "needs_you", "agy title Needs you preserved across detach")
+
+  local sb_buf = terminal.open_scrollback(reloaded_done)
+  H.assert_contains(table.concat(vim.api.nvim_buf_get_lines(sb_buf, 0, -1, false), "\n"), "weekend output line")
+end)
+
+H.test("persisted journal_offset keeps acknowledged Idle session from resurrecting as Done on restart", function()
+  local env_i = H.new_temp_env()
+  local ctx_i = H.setup_fresh_womni(env_i)
+  local sp = spaces.create_space("idlespace", env_i.space_a)
+  local sess = terminal.start_session({ space = sp, provider = "codex", cwd = env_i.space_a })
+  local jpath = journal.journal_path(sess.run_id)
+  util.atomic_write_file(
+    jpath,
+    vim.json.encode({ event_id = "stop1", provider = "codex", run_id = sess.run_id, event = "Stop", native_id = "cid-idle", ts = 1700000010 }) .. "\n"
+  )
+  journal.replay_run(sess.run_id)
+  H.assert_eq(sess.native_id, "cid-idle", "native_id captured")
+  H.assert_eq(sess.status, "idle", "viewed Stop went straight to idle")
+  H.assert_true((sess.journal_offset or 0) > 0, "journal_offset advanced and saved")
+
+  -- Simulate restart with same surviving tmux server
+  local saved_srv = ctx_i.mock_server
+  local sep = require("womni.tmux").field_separator()
+  H.setup_fresh_womni(env_i)
+  require("womni.tmux").set_runner(function(argv)
+    for _, a in ipairs(argv) do
+      if a == "list-sessions" then
+        local lines = {}
+        for _, s in pairs(saved_srv.sessions) do
+          table.insert(lines, table.concat({
+            s.name, tostring(s.created), "0", "0", "",
+            s.opts["@womni_owner"], s.opts["@womni_session_id"],
+            s.opts["@womni_space_id"], s.opts["@womni_run_id"],
+            s.opts["@womni_provider"], s.opts["@womni_cwd"],
+            s.pane_current_path, "",
+          }, sep))
+        end
+        return { code = 0, stdout = table.concat(lines, "\n") .. "\n", stderr = "" }
+      end
+    end
+    return { code = 0, stdout = "", stderr = "" }
+  end)
+  review.audit()
+  local reloaded = store.get_session(sess.id)
+  H.assert_eq(reloaded.status, "idle", "idle session did NOT resurrect as unread Done")
+  H.assert_eq(reloaded.native_id, "cid-idle", "native_id survived restart")
+end)
+
+H.test("missing tmux (code 127) and permission error return error instead of wiping live sessions", function()
+  local env_e = H.new_temp_env()
+  H.setup_fresh_womni(env_e)
+  local sp = spaces.create_space("safe", env_e.space_a)
+  local sess = terminal.start_session({ space = sp, provider = "codex", cwd = env_e.space_a })
+  local jpath = journal.journal_path(sess.run_id)
+  util.atomic_write_file(jpath, vim.json.encode({ event_id = "e1", run_id = sess.run_id, event = "UserPromptSubmit" }) .. "\n")
+
+  require("womni.tmux").set_runner(function()
+    return { code = 127, stdout = "", stderr = "ENOENT: no such file or directory" }
+  end)
+  local list, lerr = require("womni.tmux").list_sessions()
+  H.assert_true(list == nil and lerr ~= nil, "ENOENT returns error, not empty list")
+  review.audit()
+  H.assert_true(store.state.audit_stale, "audit marked stale on ENOENT")
+  H.assert_true(sess.status ~= "stopped", "running session NOT marked stopped on ENOENT")
+  H.assert_true(util.file_exists(jpath), "journal NOT deleted on ENOENT")
+end)
+
+H.test("detached pane_dead crashed session is cleaned up by review.audit()", function()
+  local env_d = H.new_temp_env()
+  local ctx_d = H.setup_fresh_womni(env_d)
+  local sp = spaces.create_space("deadspace", env_d.space_a)
+  local sess = terminal.start_session({ space = sp, provider = "codex", cwd = env_d.space_a })
+  local ts = ctx_d.mock_server.sessions[sess.tmux_session]
+  ts.pane_dead = true
+  ts.pane_dead_status = 7
+  ts.scrollback = "fatal crash while detached\n"
+  -- Write unread native_id before audit cleans up & prunes journal
+  util.atomic_write_file(
+    journal.journal_path(sess.run_id),
+    vim.json.encode({ event_id = "nid1", provider = "codex", run_id = sess.run_id, event = "SessionStart", native_id = "cid-dead" }) .. "\n"
+  )
+  review.audit()
+  H.assert_eq(sess.status, "stopped", "dead detached session marked stopped")
+  H.assert_eq(sess.last_exit_code, 7, "dead exit code captured")
+  H.assert_contains(sess.last_error, "fatal crash while detached")
+  H.assert_eq(sess.native_id, "cid-dead", "unread native_id replayed before prune")
+  H.assert_eq(ctx_d.mock_server.sessions[sess.tmux_session], nil, "dead tmux session killed")
+end)
+
+H.test("tab character in pane_title does not corrupt tmux list-sessions parsing", function()
+  local env_t = H.new_temp_env()
+  local ctx_t = H.setup_fresh_womni(env_t)
+  local sp = spaces.create_space("tabtitle", env_t.space_a)
+  local sess = terminal.start_session({ space = sp, provider = "agy", cwd = env_t.space_a })
+  ctx_t.mock_server.sessions[sess.tmux_session].pane_title = "1 needs you\twith tab"
+  local res = review.audit()
+  H.assert_eq(res.matched_count, 1, "owned session still matched despite tab in title")
+  H.assert_eq(res.unmatched_count, 0, "no bogus unmatched entry")
+  H.assert_eq(sess.status, "needs_you", "agy title still parsed")
+end)
+
+H.test("non-zero CLI crash captures pane_dead_status and error tail via remain-on-exit failed", function()
+  local env_c = H.new_temp_env()
+  local ctx_c = H.setup_fresh_womni(env_c)
+  local sp = spaces.create_space("crashspace", env_c.space_a)
+  local sess = terminal.start_session({ space = sp, provider = "codex", cwd = env_c.space_a })
+  local ts = ctx_c.mock_server.sessions[sess.tmux_session]
+  ts.pane_dead = true
+  ts.pane_dead_status = 42
+  ts.scrollback = "fatal: boom error\n"
+
+  terminal.handle_client_exit(sess.id, 0)
+  H.assert_eq(sess.status, "stopped", "marked stopped after dead pane inspection")
+  H.assert_eq(sess.last_exit_code, 42, "captured exit code 42")
+  H.assert_contains(sess.last_error, "boom error", "captured error tail")
+  H.assert_eq(ctx_c.mock_server.sessions[sess.tmux_session], nil, "dead tmux session cleaned up")
+end)
+
+H.test("unmatched agent & shell pinned in sidebar, collapse keeps count, Escape leaves running, reconnect clears warning", function()
+  -- Fresh env
+  local env2 = H.new_temp_env()
+  local ctx2 = H.setup_fresh_womni(env2)
+  local sp = spaces.create_space("main", env2.space_a)
+
+  -- Create two plugin-owned tmux sessions with NO saved records
+  ctx2.mock_server.sessions["womni-orphan-agent"] = {
+    name = "womni-orphan-agent",
+    created = 1700000000,
+    attached = 0,
+    pane_current_path = env2.space_a,
+    pane_title = "1 needs you · approve",
+    pane_dead = false,
+    pane_dead_status = 0,
+    opts = {
+      ["@womni_owner"] = "1",
+      ["@womni_session_id"] = "orphan-a",
+      ["@womni_space_id"] = sp.id,
+      ["@womni_run_id"] = "r-orphan-a",
+      ["@womni_provider"] = "agy",
+      ["@womni_cwd"] = env2.space_a,
+    },
+  }
+  ctx2.mock_server.sessions["womni-orphan-shell"] = {
+    name = "womni-orphan-shell",
+    created = 1700000001,
+    attached = 0,
+    pane_current_path = env2.space_b,
+    pane_title = "",
+    pane_dead = false,
+    pane_dead_status = 0,
+    opts = {
+      ["@womni_owner"] = "1",
+      ["@womni_session_id"] = "orphan-s",
+      ["@womni_space_id"] = sp.id,
+      ["@womni_run_id"] = "r-orphan-s",
+      ["@womni_provider"] = "shell",
+      ["@womni_cwd"] = env2.space_b,
+    },
+  }
+
+  local res = review.audit()
+  H.assert_eq(res.unmatched_count, 2, "both orphan agent and shell detected")
+  sidebar.open()
+  local buf = sidebar.get_bufnr()
+  local txt = table.concat(vim.api.nvim_buf_get_lines(buf, 0, -1, false), "\n")
+  H.assert_contains(txt, "Unmatched 2", "pinned Unmatched group shown")
+  H.assert_contains(txt, "agy", "orphan agent shown")
+  H.assert_contains(txt, "Shell", "orphan shell shown")
+
+  -- Collapse Unmatched; warning count stays in header extmark
+  store.state.unmatched_collapsed = true
+  sidebar.render()
+  local ems = vim.api.nvim_buf_get_extmarks(buf, vim.api.nvim_create_namespace("womni_sidebar"), { 0, 0 }, { 0, -1 }, { details = true })
+  local found_warn = false
+  for _, em in ipairs(ems) do
+    if em[4] and em[4].virt_text and em[4].virt_text[1] and em[4].virt_text[1][1]:find("2 unmatched", 1, true) then
+      found_warn = true
+      break
+    end
+  end
+  H.assert_true(found_warn, "header warning kept when collapsed")
+
+  -- Open review and press Escape (close) -> unmatched stays visible
+  review.open({ skip_audit = true, select_tmux = "womni-orphan-agent" })
+  H.assert_true(review.is_open())
+  review.close()
+  H.assert_eq(#store.state.unmatched, 2, "dismissing review keeps unmatched rows")
+
+  -- Reconnect orphan agent to space `sp`
+  review.set_space_picker_fn(function(_entry, cb) cb(sp) end)
+  review.set_entry_action("womni-orphan-agent", "reconnect")
+  review.apply_actions()
+  H.assert_eq(#store.state.unmatched, 1, "only shell remains unmatched")
+  local reconnected = store.get_session("orphan-a")
+  H.assert_true(reconnected ~= nil and reconnected.space_id == sp.id, "moved into chosen space")
+
+  -- Stop/reap orphan shell with confirmation
+  local confirmed_prompt = nil
+  review.set_confirm_fn(function(prompt)
+    confirmed_prompt = prompt
+    return true
+  end)
+  review.set_entry_action("womni-orphan-shell", "reap")
+  review.apply_actions()
+  H.assert_true(confirmed_prompt ~= nil and confirmed_prompt:find("Shell", 1, true) ~= nil, "reap confirmed by name")
+  H.assert_eq(#store.state.unmatched, 0, "warning cleared when count reaches 0")
+end)
+
+H.test("attached elsewhere is read-only and failed audit retains stale state", function()
+  local env3 = H.new_temp_env()
+  local ctx3 = H.setup_fresh_womni(env3)
+  local sp = spaces.create_space("ro", env3.space_a)
+
+  ctx3.mock_server.sessions["womni-attached"] = {
+    name = "womni-attached",
+    created = 1700000000,
+    attached = 1,
+    pane_current_path = env3.space_a,
+    pane_title = "",
+    pane_dead = false,
+    pane_dead_status = 0,
+    opts = {
+      ["@womni_owner"] = "1",
+      ["@womni_session_id"] = "att-1",
+      ["@womni_space_id"] = sp.id,
+      ["@womni_run_id"] = "r-att-1",
+      ["@womni_provider"] = "codex",
+      ["@womni_cwd"] = env3.space_a,
+    },
+  }
+  review.audit()
+  H.assert_eq(#store.state.unmatched, 1)
+  H.assert_true(store.state.unmatched[1].readonly, "attached elsewhere marked readonly")
+  H.assert_false(review.set_entry_action("womni-attached", "reap"), "cannot mark readonly for reap")
+
+  -- Simulate discovery failure: previous list retained with stale flag
+  ctx3.mock_server.list_error = "permission denied"
+  local res, err = review.audit()
+  H.assert_true(res == nil and err ~= nil)
+  H.assert_true(store.state.audit_stale, "audit marked stale")
+  H.assert_eq(#store.state.unmatched, 1, "previous unmatched retained")
+end)
+
+H.test("reap re-checks ownership, run_id, and attachment right before killing", function()
+  local env4 = H.new_temp_env()
+  local ctx4 = H.setup_fresh_womni(env4)
+  local sp = spaces.create_space("race", env4.space_a)
+
+  ctx4.mock_server.sessions["womni-race"] = {
+    name = "womni-race",
+    created = 1700000000,
+    attached = 0,
+    pane_current_path = env4.space_a,
+    pane_title = "",
+    pane_dead = false,
+    pane_dead_status = 0,
+    opts = {
+      ["@womni_owner"] = "1",
+      ["@womni_session_id"] = "race-1",
+      ["@womni_space_id"] = sp.id,
+      ["@womni_run_id"] = "r-old",
+      ["@womni_provider"] = "codex",
+      ["@womni_cwd"] = env4.space_a,
+    },
+  }
+  review.audit()
+  local target = store.state.unmatched[1]
+  review.set_confirm_fn(function() return true end)
+
+  -- Mutate run_id right before reap executes its live re-check
+  ctx4.mock_server.inspect_hook = function(srv)
+    if srv.sessions["womni-race"] then
+      srv.sessions["womni-race"].opts["@womni_run_id"] = "r-new"
+    end
+  end
+  local out = review.reap_targets({ target })
+  ctx4.mock_server.inspect_hook = nil
+  H.assert_eq(#out.reaped, 0, "changed run_id skipped")
+  H.assert_eq(#out.skipped, 1)
+  H.assert_true(ctx4.mock_server.sessions["womni-race"] ~= nil, "live session preserved")
+end)
+
+H.summary("test_recovery_audit")
