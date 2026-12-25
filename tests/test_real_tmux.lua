@@ -130,7 +130,7 @@ local ok_all, err_all = pcall(function()
     local py = vim.fn.jobstart({
       "python3", "-c",
       string.format(
-        "import pty, os, time, subprocess; m, s = pty.openpty(); p = subprocess.Popen([%q, '-L', %q, 'attach-session', '-t', %q], stdin=s, stdout=s, stderr=s); os.close(s); time.sleep(10); p.terminate()",
+        "import pty, os, time, subprocess; e = os.environ.copy(); e['TERM'] = e.get('TERM') if e.get('TERM') not in (None, '', 'dumb') else 'xterm-256color'; m, s = pty.openpty(); p = subprocess.Popen([%q, '-L', %q, 'attach-session', '-t', %q], stdin=s, stdout=s, stderr=s, env=e); os.close(s); time.sleep(10); p.terminate()",
         bin, sock, "=" .. sess.tmux_session
       ),
     })

@@ -319,6 +319,9 @@ local function attach_into_buffer(sess, opts)
   local child_env = vim.fn.environ()
   child_env.TMUX = nil
   child_env.TMUX_PANE = nil
+  if not child_env.TERM or child_env.TERM == "" or child_env.TERM == "dumb" then
+    child_env.TERM = "xterm-256color"
+  end
   local expected_run_id = sess.run_id
   local job_id = launch(cmd, {
     term = true,
