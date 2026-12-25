@@ -112,14 +112,24 @@ function M.open(pre_menu_override)
   bindings["D"] = function() actions.set_space_dir() end
   bindings["X"] = function() actions.delete_space() end
 
+  local cur_sid = nil
+  if pre_menu.win and sidebar.is_sidebar_win(pre_menu.win) then
+    local item = sidebar.current_item()
+    if item and item.kind == "session" then
+      cur_sid = item.id
+    end
+  end
+
   table.insert(lines, "")
   table.insert(lines, "UI / Host")
   table.insert(lines, string.format("  [s] Toggle sidebar   [v] Switch view (%s)   [r] Review sessions", store.state.sidebar_view))
   table.insert(lines, "  [L] Scrollback       [q/<Esc>] Close")
+  bindings["x"] = function() actions.stop_current(cur_sid) end
+  bindings["f"] = function() actions.forget_stopped(cur_sid) end
   bindings["s"] = function() actions.toggle_sidebar() end
   bindings["v"] = function() actions.toggle_view() end
   bindings["r"] = function() actions.open_review() end
-  bindings["L"] = function() actions.scrollback() end
+  bindings["L"] = function() actions.scrollback(cur_sid) end
 
   local buf = vim.api.nvim_create_buf(false, true)
   vim.bo[buf].buftype = "nofile"
@@ -260,7 +270,7 @@ function M.open_context(item, opts)
     if sess.status == "stopped" then
       table.insert(entries, { key = "f", label = "Forget stopped", fn = function() actions.forget_stopped(sess.id) end })
     else
-      table.insert(entries, { key = "L", label = "Scrollback", fn = function() terminal.open_scrollback(sess) end })
+      table.insert(entries, { key = "L", label = "Scrollback", fn = function() actions.scrollback(sess.id) end })
       table.insert(entries, { key = "x", label = "Stop session", fn = function() actions.stop_current(sess.id) end })
     end
   else

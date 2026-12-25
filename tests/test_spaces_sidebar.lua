@@ -364,11 +364,13 @@ H.test("delete_space stops live sessions, closes tab, keeps sidebar open, and pr
 
   -- Guard: attached_elsewhere refuses deletion and leaves Space + session intact
   s_live.attached_elsewhere = true
+  ctx.mock_server.sessions[live_tmux].attached = 1
   local refused = actions.delete_space(sp_del.id, { force = true })
   H.assert_false(refused, "refuses to delete Space with attached_elsewhere session")
   H.assert_true(store.get_space(sp_del.id) ~= nil, "Space preserved after refusal")
   H.assert_true(store.get_session(s_live.id) ~= nil, "session preserved after refusal")
   s_live.attached_elsewhere = false
+  ctx.mock_server.sessions[live_tmux].attached = 0
 
   -- Force delete stops live tmux session, forgets all sessions, removes Space, closes tab, keeps sidebar open
   local deleted = actions.delete_space(sp_del.id, { force = true })
@@ -391,8 +393,115 @@ H.test("delete_space stops live sessions, closes tab, keeps sidebar open, and pr
   spaces.ensure_tabpage(store.get_space(sp2.id))
   H.assert_true(actions.delete_space(sp1.id, { force = true }), "delete sp1 ok")
   H.assert_true(actions.delete_space(sp2.id, { force = true }), "delete last remaining Space ok")
+  H.assert_eq(store.get_space(sp2.id), nil, "last Space deleted")
   H.assert_eq(#store.state.spaces, 0, "no Spaces remain")
   H.assert_eq(store.state.active_space_id, nil, "active_space_id cleared")
+end)
+
+H.test("delete_space live client guard, partial failure retention, inactive focus, and Space validation", function()
+  local env2 = H.new_temp_env()
+  local ctx2 = H.setup_fresh_womni(env2)
+  local sp1 = spaces.create_space("sp-one", env2.space_a)
+  local sp2 = spaces.create_space("sp-two", env2.space_b)
+  local sp3 = spaces.create_space("sp-three", env2.override_dir)
+
+  -- Validation: missing dir and duplicate name rejected
+  local bad_dir, bad_dir_err = spaces.create_space("bad-dir", vim.fs.joinpath(env2.base, "missing-dir"))
+  H.assert_eq(bad_dir, nil, "missing dir rejected")
+  H.assert_contains(bad_dir_err, "does not exist")
+  local dup, dup_err = spaces.create_space("sp-one", env2.space_a)
+  H.assert_eq(dup, nil, "duplicate name rejected")
+  H.assert_contains(dup_err, "already exists")
+
+  -- Two clients attached between audit and delete_space! -> refused
+  terminal.set_jobpid(function(jid) return jid + 5000 end)
+  local s_live = terminal.start_session({ space = sp1, provider = "shell" })
+  local ts = ctx2.mock_server.sessions[s_live.tmux_session]
+  ts.clients = {
+    { pid = 5000 + s_live.job_id, name = "/dev/pts/10" },
+    { pid = 9999, name = "/dev/pts/11" },
+  }
+  H.assert_false(terminal.stop_session(s_live), "stop_session refuses when second client attached")
+  H.assert_false(actions.delete_space(sp1.id, { force = true }), "delete_space! refuses when second client attached")
+  H.assert_true(ctx2.mock_server.sessions[s_live.tmux_session] ~= nil, "tmux session survived")
+
+  -- Sole local client stop succeeds
+  ts.clients = { { pid = 5000 + s_live.job_id, name = "/dev/pts/10" } }
+  s_live.attached_elsewhere = false
+  local ok_stop, stop_err = terminal.stop_session(s_live)
+  H.assert_true(ok_stop, "sole local client stop succeeded: " .. tostring(stop_err))
+  H.assert_eq(s_live.status, "stopped")
+
+  -- Partial bulk-stop failure keeps Space and saved rows
+  local s_a = terminal.start_session({ space = sp1, provider = "shell" })
+  local s_b = terminal.start_session({ space = sp1, provider = "codex" })
+  local orig_stop = terminal.stop_session
+  local call_n = 0
+  terminal.stop_session = function(s)
+    call_n = call_n + 1
+    if call_n == 2 then
+      return false, "simulated stop failure"
+    end
+    return orig_stop(s)
+  end
+  local partial_ok = actions.delete_space(sp1.id, { force = true })
+  terminal.stop_session = orig_stop
+  H.assert_false(partial_ok, "partial bulk-stop fails safely")
+  H.assert_true(store.get_space(sp1.id) ~= nil, "Space retained on partial failure")
+  H.assert_true(store.get_session(s_a.id) ~= nil and store.get_session(s_b.id) ~= nil, "rows retained")
+
+  -- Deleting an inactive Space keeps focus on sp2
+  spaces.switch_space(sp2.id)
+  local win_in_sp2 = vim.api.nvim_get_current_win()
+  H.assert_true(actions.delete_space(sp3.id, { force = true }), "delete inactive sp3 ok")
+  H.assert_eq(vim.api.nvim_get_current_tabpage(), sp2.tabpage, "kept focus on sp2 tab")
+  H.assert_eq(vim.api.nvim_get_current_win(), win_in_sp2, "kept focus on sp2 pane")
+  H.assert_eq(store.state.active_space_id, sp2.id, "active_space_id remained sp2")
+
+  -- Deleting last Space clears womni_space_id on surviving tab
+  actions.delete_space(sp1.id, { force = true })
+  actions.delete_space(sp2.id, { force = true })
+  H.assert_eq(vim.t[vim.api.nvim_get_current_tabpage()].womni_space_id, nil, "cleared womni_space_id on last tab")
+end)
+
+H.test("menu from sidebar acts on selected session, toggle_sidebar bootstraps audit/poll, tabclose keeps sidebar alive", function()
+  local env3 = H.new_temp_env()
+  local ctx3 = H.setup_fresh_womni(env3)
+  require("womni.config").get().poll_ms = 5000
+  local sp1 = spaces.create_space("m-one", env3.space_a)
+  local sp2 = spaces.create_space("m-two", env3.space_b)
+  local s1 = terminal.start_session({ space = sp1, provider = "codex" })
+  ctx3.mock_server.sessions[s1.tmux_session].scrollback = "SIDEBAR_MENU_SB\n"
+
+  H.assert_false(store.state.audit_done)
+  actions.toggle_sidebar()
+  H.assert_true(store.state.audit_done, "toggle_sidebar ran initial audit")
+  H.assert_true(require("womni.review").is_poll_running(), "toggle_sidebar started poll timer")
+  require("womni.review").stop_poll_timer()
+
+  -- Focus sidebar on s1 and invoke menu -> [L] Scrollback targets s1
+  store.state.sidebar_view = "spaces"
+  sidebar.open({ focus = true })
+  sidebar.render()
+  local sb_win = sidebar.find_win_in_tab(vim.api.nvim_get_current_tabpage())
+  local s1_row
+  for idx, item in ipairs(sidebar.row_meta_snapshot()) do
+    if item.kind == "session" and item.id == s1.id then s1_row = idx end
+  end
+  H.assert_true(s1_row ~= nil)
+  vim.api.nvim_win_set_cursor(sb_win, { s1_row, 0 })
+  local _, m_buf = menu.open()
+  vim.api.nvim_feedkeys("L", "x", false)
+  H.assert_contains(table.concat(vim.api.nvim_buf_get_lines(vim.api.nvim_get_current_buf(), 0, -1, false), "\n"), "SIDEBAR_MENU_SB")
+  menu.close()
+
+  -- :tabclose on sp2 keeps sidebar open in sp1
+  spaces.switch_space(sp2.id)
+  sidebar.sync_tab(sp2.tabpage)
+  vim.cmd("tabclose")
+  vim.wait(100, function() return false end, 10)
+  H.assert_true(sidebar.is_open(), "sidebar remained open after :tabclose")
+  H.assert_true(sidebar.find_win_in_tab(sp1.tabpage) ~= nil, "sp1 sidebar window survived")
 end)
 
 H.summary("test_spaces_sidebar")

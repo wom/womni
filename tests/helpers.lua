@@ -137,6 +137,13 @@ function M.new_mock_tmux(util)
       if not s then
         return { code = 1, stdout = "", stderr = "can't find session: " .. tostring(target) }
       end
+      if type(s.clients) == "table" and #s.clients > 0 then
+        local out = {}
+        for _, c in ipairs(s.clients) do
+          table.insert(out, tostring(c.pid) .. " " .. tostring(c.name or "/dev/pts/1"))
+        end
+        return { code = 0, stdout = table.concat(out, "\n") .. "\n", stderr = "" }
+      end
       if s.attached and s.attached > 0 and s.client_pid then
         return { code = 0, stdout = tostring(s.client_pid) .. " " .. (s.attached_list or "/dev/pts/1") .. "\n", stderr = "" }
       end
@@ -173,8 +180,25 @@ function M.new_mock_tmux(util)
         if var == "@womni_run_id" then return s.opts["@womni_run_id"] or "" end
         if var == "@womni_session_id" then return s.opts["@womni_session_id"] or "" end
         if var == "@womni_space_id" then return s.opts["@womni_space_id"] or "" end
-        if var == "session_attached" then return tostring(s.attached or 0) end
-        if var == "session_attached_list" then return s.attached_list or "" end
+        if var == "session_attached" then
+          if type(s.clients) == "table" and #s.clients > 0 then
+            return tostring(#s.clients)
+          end
+          return tostring(s.attached or 0)
+        end
+        if var == "session_attached_list" then
+          if s.attached_list and s.attached_list ~= "" then
+            return s.attached_list
+          end
+          if type(s.clients) == "table" and #s.clients > 0 then
+            local names = {}
+            for _, c in ipairs(s.clients) do
+              table.insert(names, tostring(c.name or "/dev/pts/1"))
+            end
+            return table.concat(names, ",")
+          end
+          return ""
+        end
         if var == "pane_dead" then return s.pane_dead and "1" or "0" end
         return ""
       end
@@ -286,10 +310,22 @@ function M.new_mock_tmux(util)
       local lines = {}
       for _, s in pairs(server.sessions) do
         local safe_title = (s.pane_title or ""):gsub("\t", " ")
+        local attached_list = s.attached_list
+        if (not attached_list or attached_list == "") and type(s.clients) == "table" and #s.clients > 0 then
+          local names = {}
+          for _, c in ipairs(s.clients) do
+            table.insert(names, tostring(c.name or "/dev/pts/1"))
+          end
+          attached_list = table.concat(names, ",")
+        end
+        local attached_count = s.attached or 0
+        if attached_count == 0 and type(s.clients) == "table" and #s.clients > 0 then
+          attached_count = #s.clients
+        end
         local row = {
           s.name,
           tostring(s.created or 0),
-          tostring(s.attached or 0),
+          tostring(attached_count),
           s.pane_dead and "1" or "0",
           s.pane_dead and tostring(s.pane_dead_status or 1) or "",
           s.opts["@womni_owner"] or "",
@@ -300,7 +336,7 @@ function M.new_mock_tmux(util)
           s.opts["@womni_cwd"] or "",
           s.pane_current_path or "",
           s.session_uid or "$1",
-          s.attached_list or "",
+          attached_list or "",
           safe_title,
         }
         table.insert(lines, table.concat(row, sep))

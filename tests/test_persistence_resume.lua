@@ -137,4 +137,161 @@ H.test("rejected CLI resume preserves saved row and error", function()
   H.assert_eq(s_fail.status, "stopped", "status stays stopped")
 end)
 
+H.test("malformed state.json survives open and quit untouched", function()
+  local env_m = H.new_temp_env()
+  local sp_path = vim.fs.joinpath(env_m.state_dir, "state.json")
+  util.atomic_write_file(sp_path, "{ not valid json")
+  H.setup_fresh_womni(env_m)
+  H.assert_true(store.is_unreadable(), "store marked unreadable")
+  local ok_save, save_err = store.save()
+  H.assert_false(ok_save, "save refused on unreadable state")
+  H.assert_contains(save_err, "unreadable")
+  vim.api.nvim_exec_autocmds("VimLeavePre", { group = "womni" })
+  H.assert_eq(util.read_file(sp_path), "{ not valid json", "original malformed bytes preserved")
+end)
+
+H.test("held lock surfaces error on delete_space and preserves journal on failed stop save", function()
+  local env_l = H.new_temp_env()
+  H.setup_fresh_womni(env_l)
+  local sp = spaces.create_space("locked-sp", env_l.space_a)
+  local sess = terminal.start_session({ space = sp, provider = "codex" })
+  local jpath = require("womni.journal").journal_path(sess.run_id)
+  util.atomic_write_file(
+    jpath,
+    vim.json.encode({ event_id = "lk1", provider = "codex", run_id = sess.run_id, event = "SessionStart", native_id = "cid-keep" }) .. "\n"
+  )
+
+  -- Hold state lock using current live PID so acquire_lock won't steal it
+  local lock_path = require("womni.config").store_path() .. ".lock"
+  vim.uv.fs_symlink(tostring(vim.uv.os_getpid()), lock_path)
+
+  local del_ok = require("womni.actions").delete_space(sp.id, { force = true })
+  H.assert_false(del_ok, "delete_space failed when lock held")
+  H.assert_true(store.get_space(sp.id) ~= nil, "Space restored in memory on failed commit")
+  H.assert_true(util.file_exists(jpath), "journal preserved when stop save failed")
+
+  vim.uv.fs_unlink(lock_path)
+  -- Retrying save now commits recovered native_id
+  H.assert_eq(sess.native_id, "cid-keep", "native_id recovered before stop")
+end)
+
+H.test("concurrent delete + unrelated edit + session add + refresh field clears + baseline nil merge", function()
+  local env_c = H.new_temp_env()
+  H.setup_fresh_womni(env_c)
+  local sp_del = spaces.create_space("del-me", env_c.space_a)
+  local sp_keep = spaces.create_space("keep-me", env_c.space_b)
+  local s_keep = terminal.start_session({ space = sp_keep, provider = "codex" })
+  s_keep.status = "needs_you"
+  s_keep.needs_you_since = 100
+  s_keep.needs_you_reason = "approve"
+  s_keep.label = "old-label"
+  store.save()
+
+  local path = require("womni.config").store_path()
+  local disk = util.read_json(path)
+  -- Simulate Editor B deleting sp_del, clearing fields on s_keep, and adding a new session in sp_del
+  local new_spaces = {}
+  for _, rsp in ipairs(disk.spaces) do
+    if rsp.id ~= sp_del.id then table.insert(new_spaces, rsp) end
+  end
+  disk.spaces = new_spaces
+  disk.sessions[s_keep.id].status = "idle"
+  disk.sessions[s_keep.id].needs_you_since = nil
+  disk.sessions[s_keep.id].needs_you_reason = nil
+  disk.sessions[s_keep.id].label = nil
+  disk.sessions["new_in_del"] = {
+    id = "new_in_del",
+    run_id = "r_new_del",
+    space_id = sp_del.id,
+    provider = "copilot",
+    cwd = env_c.space_a,
+    tmux_session = "womni-new_in_del",
+    status = "working",
+    created_at = 200,
+    updated_at = 200,
+  }
+  util.atomic_write_json(path, disk)
+
+  -- Local stale Editor A makes an unrelated edit and saves
+  sp_keep.collapsed = true
+  H.assert_true(store.save())
+  local merged = util.read_json(path)
+  local sp_ids = {}
+  for _, rsp in ipairs(merged.spaces) do sp_ids[rsp.id] = true end
+  -- Surviving session new_in_del must have an existing Space
+  H.assert_true(merged.sessions["new_in_del"] ~= nil, "concurrent session preserved")
+  H.assert_true(sp_ids[merged.sessions["new_in_del"].space_id], "every surviving session has an existing Space")
+
+  -- Simulate Editor B deleting sp_del cleanly (with no session in it)
+  local d2 = util.read_json(path)
+  d2.sessions["new_in_del"] = nil
+  local keep_only = {}
+  for _, rsp in ipairs(d2.spaces) do
+    if rsp.id ~= sp_del.id then table.insert(keep_only, rsp) end
+  end
+  d2.spaces = keep_only
+  util.atomic_write_json(path, d2)
+  sp_keep.collapsed = false
+  H.assert_true(store.save())
+  local m2 = util.read_json(path)
+  for _, rsp in ipairs(m2.spaces) do
+    H.assert_true(rsp.id ~= sp_del.id, "deleted Space NOT resurrected by stale editor")
+  end
+
+  -- Refresh clears fields deleted on disk
+  local d3 = util.read_json(path)
+  d3.sessions[s_keep.id].status = "idle"
+  d3.sessions[s_keep.id].needs_you_since = nil
+  d3.sessions[s_keep.id].needs_you_reason = nil
+  d3.sessions[s_keep.id].label = nil
+  util.atomic_write_json(path, d3)
+  -- Re-load baseline first with those fields set, then clear on disk
+  store.load(path)
+  s_keep = store.get_session(s_keep.id)
+  s_keep.needs_you_since = 100
+  s_keep.needs_you_reason = "approve"
+  s_keep.label = "old-label"
+  store.save(path)
+  local d4 = util.read_json(path)
+  d4.sessions[s_keep.id].needs_you_since = nil
+  d4.sessions[s_keep.id].needs_you_reason = nil
+  d4.sessions[s_keep.id].label = nil
+  util.atomic_write_json(path, d4)
+  H.assert_true(store.refresh(path))
+  H.assert_eq(s_keep.needs_you_since, nil, "needs_you_since cleared by refresh")
+  H.assert_eq(s_keep.needs_you_reason, nil, "needs_you_reason cleared by refresh")
+  H.assert_eq(s_keep.label, nil, "label cleared by refresh")
+
+  -- baseline == nil merges conservatively instead of overwriting disk
+  store.reset()
+  store.add_space({ id = "fresh_sp", name = "fresh", dir = env_c.space_a })
+  H.assert_true(store.save(path))
+  local m3 = util.read_json(path)
+  local seen = {}
+  for _, rsp in ipairs(m3.spaces) do seen[rsp.id] = true end
+  H.assert_true(seen[sp_keep.id] and seen["fresh_sp"], "baseline==nil save merged both Spaces")
+end)
+
+H.test("apply_layout_node does not leak listed [No Name] buffers", function()
+  local env_b = H.new_temp_env()
+  H.setup_fresh_womni(env_b)
+  local sp = spaces.create_space("noleak", env_b.space_a)
+  terminal.start_session({ space = sp, provider = "codex" })
+  terminal.start_session({ space = sp, provider = "shell" })
+  spaces.snapshot_layout(sp)
+  local function listed_unnamed_count()
+    local c = 0
+    for _, b in ipairs(vim.api.nvim_list_bufs()) do
+      if vim.api.nvim_buf_is_valid(b) and vim.bo[b].buflisted and vim.api.nvim_buf_get_name(b) == "" and vim.bo[b].buftype == "" then
+        c = c + 1
+      end
+    end
+    return c
+  end
+  local before = listed_unnamed_count()
+  spaces.restore_layout(sp)
+  local after = listed_unnamed_count()
+  H.assert_eq(after, before, "layout restore did not leak listed [No Name] buffers")
+end)
+
 H.summary("test_persistence_resume")

@@ -17,7 +17,8 @@ for test_file in \
   "$ROOT/tests/test_status_triage.lua" \
   "$ROOT/tests/test_persistence_resume.lua" \
   "$ROOT/tests/test_recovery_audit.lua" \
-  "$ROOT/tests/test_e2e_terminal.lua"; do
+  "$ROOT/tests/test_e2e_terminal.lua" \
+  "$ROOT/tests/test_real_tmux.lua"; do
   echo "==> Running $(basename "$test_file")"
   if ! nvim --headless -u NONE \
     --cmd "set rtp^=$ROOT" \

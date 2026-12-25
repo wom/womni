@@ -10,13 +10,109 @@ local util = require("womni.util")
 local M = {}
 
 local jobstart_fn = nil
+local jobpid_fn = nil
 
 function M.set_jobstart(fn)
   jobstart_fn = fn
 end
 
+function M.set_jobpid(fn)
+  jobpid_fn = fn
+end
+
 local function default_jobstart(cmd, opts)
   return vim.fn.jobstart(cmd, opts)
+end
+
+local function get_jobpid(job_id)
+  if not job_id or job_id <= 0 then
+    return nil
+  end
+  if jobpid_fn then
+    return jobpid_fn(job_id)
+  end
+  local ok, pid = pcall(vim.fn.jobpid, job_id)
+  if ok and type(pid) == "number" and pid > 0 then
+    return pid
+  end
+  return nil
+end
+
+function M.is_our_sole_client(sess, tmux_name, attached_count)
+  if (attached_count or 0) ~= 1 then
+    return false, nil
+  end
+  if not sess or not sess.bufnr or not vim.api.nvim_buf_is_valid(sess.bufnr) or not sess.job_id then
+    return false, nil
+  end
+  local my_pid = get_jobpid(sess.job_id)
+  if not my_pid then
+    return false, nil
+  end
+  local clients = tmux.list_clients(tmux_name or sess.tmux_session)
+  if not clients or #clients ~= 1 then
+    return false, nil
+  end
+  if clients[1].pid == my_pid and clients[1].name and clients[1].name ~= "" then
+    return true, clients[1].name
+  end
+  return false, nil
+end
+
+function M.verify_live_ownership(sess, _opts)
+  if not sess then
+    return false, "session not found"
+  end
+  local live, err = tmux.inspect_session(sess.tmux_session)
+  if not live then
+    return false, err or "failed to inspect tmux session"
+  end
+  if not live.exists then
+    sess.attached_elsewhere = false
+    sess.uncertain_owner = false
+    return true, nil, { exists = false }
+  end
+  if live.owner ~= "1"
+    or (sess.run_id and live.run_id ~= sess.run_id)
+    or (live.session_id ~= "" and live.session_id ~= sess.id)
+  then
+    sess.uncertain_owner = true
+    store.notify()
+    return false, "session ownership or run identity changed"
+  end
+  local attached = tonumber(live.attached) or 0
+  if attached == 0 then
+    sess.attached_elsewhere = false
+    sess.uncertain_owner = false
+    return true, nil, { exists = true, live = live, attached = 0, client = nil }
+  end
+  if attached == 1 then
+    local sole, client_name = M.is_our_sole_client(sess, sess.tmux_session, attached)
+    if sole then
+      sess.attached_elsewhere = false
+      sess.uncertain_owner = false
+      return true, nil, { exists = true, live = live, attached = 1, client = client_name }
+    end
+  end
+  sess.attached_elsewhere = true
+  store.notify()
+  return false, "session is attached in another client"
+end
+
+local function replace_dead_session_buf(sess, old_buf)
+  if not old_buf or not vim.api.nvim_buf_is_valid(old_buf) then
+    return
+  end
+  local placeholder = nil
+  for _, win in ipairs(vim.api.nvim_list_wins()) do
+    if vim.api.nvim_win_is_valid(win) and vim.api.nvim_win_get_buf(win) == old_buf then
+      if not placeholder then
+        placeholder = spaces.get_or_create_placeholder(sess)
+      end
+      pcall(vim.api.nvim_win_set_buf, win, placeholder)
+    end
+  end
+  pcall(vim.api.nvim_buf_delete, old_buf, { force = true })
 end
 
 local function parse_osc_title(seq)
@@ -91,19 +187,32 @@ local function mark_stopped(sess, opts)
   sess.last_exit_code = opts.exit_code
   sess.last_error = opts.error
   status.transition(sess, "stopped", { ts = util.now() })
-  store.save()
-  if old_run_id then
+  local saved_ok, save_err = store.save()
+  if saved_ok and old_run_id then
     journal.prune_run(old_run_id)
   end
   if sess.placeholder_bufnr and vim.api.nvim_buf_is_valid(sess.placeholder_bufnr) then
     spaces.render_placeholder(sess)
   end
   store.notify()
+  return saved_ok, save_err
 end
 
-function M.handle_client_exit(session_id, _exit_code)
+function M.handle_client_exit(session_id, _exit_code, opts)
+  opts = opts or {}
   local sess = store.get_session(session_id)
   if not sess then
+    return
+  end
+  if opts.run_id and sess.run_id ~= opts.run_id then
+    return
+  end
+  if opts.job_id and sess.job_id and sess.job_id ~= opts.job_id then
+    return
+  end
+  if sess.status == "stopped" then
+    -- Already handled (e.g., crash cleanup in reconcile() or stop_session);
+    -- never overwrite captured last_exit_code / last_error with 0 / nil.
     return
   end
   local info, err = tmux.inspect_session(sess.tmux_session)
@@ -119,19 +228,52 @@ function M.handle_client_exit(session_id, _exit_code)
 
   if not info.exists then
     -- Clean exit (remain-on-exit failed destroyed the session immediately)
-    mark_stopped(sess, { exit_code = 0, error = nil })
+    local ok_save, save_err = mark_stopped(sess, { exit_code = 0, error = nil })
+    if not ok_save then
+      vim.notify("womni: failed to save stopped session state: " .. tostring(save_err), vim.log.levels.ERROR)
+    end
     return
   end
 
   if info.pane_dead then
     -- Non-zero exit kept alive by remain-on-exit failed
+    local attached = tonumber(info.attached) or 0
+    local client_name = nil
+    if attached > 0 then
+      local sole, cname = M.is_our_sole_client(sess, sess.tmux_session, attached)
+      if not sole then
+        sess.attached_elsewhere = true
+        sess.bufnr = nil
+        sess.job_id = nil
+        store.notify()
+        return
+      end
+      client_name = cname
+    end
     local captured = tmux.capture_pane(sess.tmux_session, { start = "-50" }) or ""
     local trimmed = vim.trim(captured)
     if trimmed == "" then
       trimmed = string.format("exited with status %s", tostring(info.pane_dead_status or "?"))
     end
-    tmux.kill_session(sess.tmux_session)
-    mark_stopped(sess, { exit_code = info.pane_dead_status, error = trimmed })
+    local killed, kerr = tmux.kill_session_guarded({
+      name = sess.tmux_session,
+      run_id = info.run_id or "",
+      session_id = info.session_id or "",
+      space_id = info.space_id or "",
+      attached = attached,
+      client = client_name,
+      pane_dead = true,
+    })
+    if not killed then
+      vim.notify("womni: failed to clean up crashed session: " .. tostring(kerr), vim.log.levels.WARN)
+      return
+    end
+    local old_buf = sess.bufnr
+    local ok_save, save_err = mark_stopped(sess, { exit_code = info.pane_dead_status, error = trimmed })
+    replace_dead_session_buf(sess, old_buf)
+    if not ok_save then
+      vim.notify("womni: failed to save crashed session state: " .. tostring(save_err), vim.log.levels.ERROR)
+    end
     vim.notify(
       string.format("womni: %s exited with code %s", sess.label or sess.provider, tostring(info.pane_dead_status or "?")),
       vim.log.levels.ERROR
@@ -146,7 +288,10 @@ function M.handle_client_exit(session_id, _exit_code)
     sess.term_title = info.pane_title
     providers.apply_title(sess, info.pane_title)
   end
-  store.save()
+  local ok_save, save_err = store.save()
+  if not ok_save then
+    vim.notify("womni: failed to save detached session state: " .. tostring(save_err), vim.log.levels.ERROR)
+  end
   store.notify()
 end
 
@@ -174,13 +319,14 @@ local function attach_into_buffer(sess, opts)
   local child_env = vim.fn.environ()
   child_env.TMUX = nil
   child_env.TMUX_PANE = nil
+  local expected_run_id = sess.run_id
   local job_id = launch(cmd, {
     term = true,
     clear_env = true,
     env = child_env,
-    on_exit = function(_, code)
+    on_exit = function(jid, code)
       vim.schedule(function()
-        M.handle_client_exit(sess.id, code)
+        M.handle_client_exit(sess.id, code, { run_id = expected_run_id, job_id = jid })
       end)
     end,
   })
@@ -246,6 +392,8 @@ function M.start_session(opts)
   })
   store.save()
 
+  journal.start()
+
   local ok, err = tmux.create_session({
     session_id = session_id,
     space_id = sp.id,
@@ -261,7 +409,7 @@ function M.start_session(opts)
     return nil, err
   end
 
-  journal.start()
+  journal.replay_run(sess.run_id)
 
   local _, attach_err = attach_into_buffer(sess, {
     force_split = opts.force_split,
@@ -281,6 +429,14 @@ function M.attach_session(sess, opts)
   if not sp then
     return nil, "owning space not found"
   end
+  local ok_own, own_err, own_info = M.verify_live_ownership(sess)
+  if not ok_own then
+    return nil, own_err
+  end
+  if own_info and not own_info.exists then
+    mark_stopped(sess, { exit_code = 0, error = nil })
+    return nil, "tmux session no longer exists"
+  end
   if sess.bufnr and vim.api.nvim_buf_is_valid(sess.bufnr) then
     spaces.open_in_main_area(sp, sess.bufnr, opts)
     if opts and opts.enter_insert then
@@ -289,8 +445,12 @@ function M.attach_session(sess, opts)
     return sess.bufnr, nil
   end
   journal.start()
-  providers.on_session_live(sess, { seek_eof = true })
-  return attach_into_buffer(sess, opts)
+  providers.on_session_live(sess)
+  local buf, aerr = attach_into_buffer(sess, opts)
+  if buf and sess.run_id then
+    journal.replay_run(sess.run_id)
+  end
+  return buf, aerr
 end
 
 function M.resume_session(sess, opts)
@@ -341,6 +501,8 @@ function M.resume_session(sess, opts)
   sess.updated_at = util.now()
   store.save()
 
+  journal.start()
+
   local ok, err = tmux.create_session({
     session_id = sess.id,
     space_id = sess.space_id,
@@ -357,8 +519,8 @@ function M.resume_session(sess, opts)
     return false, err
   end
 
-  journal.start()
-  providers.on_session_live(sess, { seek_eof = true })
+  journal.replay_run(sess.run_id)
+  providers.on_session_live(sess)
   local _, attach_err = attach_into_buffer(sess, opts)
   if attach_err then
     return false, attach_err
@@ -370,6 +532,16 @@ function M.open_session(sess, opts)
   opts = opts or {}
   if not sess then
     return false, "session not found"
+  end
+  if sess.status ~= "stopped" then
+    local ok_own, own_err, own_info = M.verify_live_ownership(sess)
+    if not ok_own then
+      return false, own_err
+    end
+    if own_info and not own_info.exists then
+      mark_stopped(sess, { exit_code = 0, error = nil })
+      return false, "tmux session no longer exists"
+    end
   end
   local sp = store.get_space(sess.space_id)
   local ok, err = status.with_ack_suppressed(function()
@@ -396,14 +568,31 @@ function M.stop_session(sess)
   if not sess then
     return false, "session not found"
   end
-  local ok, err = tmux.kill_session(sess.tmux_session)
-  if not ok then
-    return false, err
+  local ok_own, own_err, own_info = M.verify_live_ownership(sess)
+  if not ok_own then
+    return false, own_err
+  end
+  if own_info and own_info.exists then
+    local ok, err = tmux.kill_session_guarded({
+      name = sess.tmux_session,
+      run_id = own_info.live.run_id or "",
+      session_id = own_info.live.session_id or "",
+      space_id = own_info.live.space_id or "",
+      attached = own_info.attached or 0,
+      client = own_info.client,
+      pane_dead = own_info.live.pane_dead,
+    })
+    if not ok then
+      return false, err
+    end
   end
   if sess.bufnr and vim.api.nvim_buf_is_valid(sess.bufnr) then
     pcall(vim.api.nvim_buf_delete, sess.bufnr, { force = true })
   end
-  mark_stopped(sess, { exit_code = 0, error = nil })
+  local saved_ok, save_err = mark_stopped(sess, { exit_code = 0, error = nil })
+  if not saved_ok then
+    return false, save_err
+  end
   return true, nil
 end
 
@@ -423,7 +612,10 @@ function M.forget_session(sess)
     spaces.remove_session_from_layout(sp, sess.id)
   end
   store.remove_session(sess.id)
-  store.save()
+  local ok_save, save_err = store.save()
+  if not ok_save then
+    return false, save_err
+  end
   return true, nil
 end
 

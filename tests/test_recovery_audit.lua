@@ -362,4 +362,238 @@ H.test("reap re-checks ownership, run_id, and attachment right before killing", 
   H.assert_true(ctx4.mock_server.sessions["womni-race"] ~= nil, "live session preserved")
 end)
 
+H.test("async audit ignores newly launched runs and stale on_exit ignores replacement client", function()
+  local env_r = H.new_temp_env()
+  local ctx_r = H.setup_fresh_womni(env_r)
+  local sp = spaces.create_space("races", env_r.space_a)
+
+  -- Launch session while async list-sessions runs (pre-launch empty snapshot)
+  local new_sess = nil
+  local done = false
+  local orig_runner = require("womni.tmux").set_runner
+  local sep = require("womni.tmux").field_separator()
+  local _, base_runner = H.new_mock_tmux(util)
+  orig_runner(function(argv)
+    for _, a in ipairs(argv) do
+      if a == "list-sessions" and not new_sess then
+        -- Launch new_sess after snapshot was taken before discovery!
+        new_sess = terminal.start_session({ space = sp, provider = "codex" })
+        return { code = 1, stdout = "", stderr = "no server running on /tmp/tmux-womni" }
+      end
+    end
+    return base_runner(argv)
+  end)
+  review.audit_async(function() done = true end)
+  H.assert_true(vim.wait(1000, function() return done end, 10))
+  H.assert_true(new_sess ~= nil)
+  H.assert_true(new_sess.status ~= "stopped", "pre-launch discovery did NOT stop newly launched session")
+
+  -- Stale on_exit after resume leaves replacement buffer & job untouched
+  local old_run = new_sess.run_id
+  local old_job = new_sess.job_id
+  orig_runner(base_runner)
+  local ok_res = terminal.resume_session(new_sess)
+  H.assert_true(ok_res)
+  local cur_buf = new_sess.bufnr
+  local cur_job = new_sess.job_id
+  terminal.handle_client_exit(new_sess.id, 0, { run_id = old_run, job_id = old_job })
+  H.assert_eq(new_sess.bufnr, cur_buf, "stale on_exit preserved replacement buffer")
+  H.assert_eq(new_sess.job_id, cur_job, "stale on_exit preserved replacement job")
+  H.assert_true(new_sess.status ~= "stopped")
+end)
+
+H.test("non-zero crash preserves exit code and error tail across reconcile + handle_client_exit", function()
+  local env_x = H.new_temp_env()
+  local ctx_x = H.setup_fresh_womni(env_x)
+  local sp = spaces.create_space("crashrace", env_x.space_a)
+  local sess = terminal.start_session({ space = sp, provider = "codex" })
+  local old_buf = sess.bufnr
+  local old_run = sess.run_id
+  local old_job = sess.job_id
+  local ts = ctx_x.mock_server.sessions[sess.tmux_session]
+  ts.pane_dead = true
+  ts.pane_dead_status = 23
+  ts.scrollback = "REAL_CRASH_DIAG\n"
+
+  review.audit()
+  H.assert_eq(sess.status, "stopped")
+  H.assert_eq(sess.last_exit_code, 23, "reconcile captured code 23")
+  H.assert_contains(sess.last_error, "REAL_CRASH_DIAG")
+  H.assert_false(vim.api.nvim_buf_is_valid(old_buf), "dead terminal buffer cleaned up")
+
+  -- Delayed client exit after reconcile killed the session must NOT wipe crash diagnostics
+  terminal.handle_client_exit(sess.id, 0, { run_id = old_run, job_id = old_job })
+  H.assert_eq(sess.last_exit_code, 23, "exit code 23 preserved")
+  H.assert_contains(sess.last_error, "REAL_CRASH_DIAG", "error tail preserved")
+end)
+
+H.test("Review keeps marked actions across polls, notices vanished rows, cancels picker cleanly, and leaks zero Copilot watchers", function()
+  local env_v = H.new_temp_env()
+  local ctx_v = H.setup_fresh_womni(env_v)
+  local sp = spaces.create_space("rev", env_v.space_a)
+  local cop_dir = vim.fs.joinpath(env_v.copilot_dir, "orphan-cop-conv")
+  vim.fn.mkdir(cop_dir, "p")
+  util.atomic_write_file(
+    journal.journal_path("r-unm-cop"),
+    vim.json.encode({ event_id = "c1", provider = "copilot", run_id = "r-unm-cop", event = "UserPromptSubmit", native_id = "orphan-cop-conv", ts = 10 }) .. "\n"
+  )
+  ctx_v.mock_server.sessions["womni-unm-cop"] = {
+    name = "womni-unm-cop",
+    created = 1700000000,
+    attached = 0,
+    pane_current_path = env_v.space_a,
+    pane_title = "",
+    pane_dead = false,
+    pane_dead_status = 0,
+    opts = {
+      ["@womni_owner"] = "1",
+      ["@womni_session_id"] = "unm-cop",
+      ["@womni_space_id"] = sp.id,
+      ["@womni_run_id"] = "r-unm-cop",
+      ["@womni_provider"] = "copilot",
+      ["@womni_cwd"] = env_v.space_a,
+    },
+  }
+  ctx_v.mock_server.sessions["womni-unm-dead"] = {
+    name = "womni-unm-dead",
+    created = 1700000001,
+    attached = 0,
+    pane_current_path = env_v.space_a,
+    pane_title = "",
+    pane_dead = true,
+    pane_dead_status = 9,
+    opts = {
+      ["@womni_owner"] = "1",
+      ["@womni_session_id"] = "unm-dead",
+      ["@womni_space_id"] = sp.id,
+      ["@womni_run_id"] = "r-unm-dead",
+      ["@womni_provider"] = "codex",
+      ["@womni_cwd"] = env_v.space_a,
+    },
+  }
+
+  review.open()
+  H.assert_eq(require("womni.providers.copilot").watched_native_id("__audit__"), nil, "no leaked __audit__ Copilot watcher")
+  H.assert_false(review.set_entry_action("womni-unm-dead", "reconnect"), "pane_dead row cannot be marked reconnect")
+  H.assert_true(review.set_entry_action("womni-unm-cop", "reap"))
+
+  -- Poll runs while Review is open: action stays "reap"
+  review.audit()
+  local entry = nil
+  for _, e in ipairs(review.last_entries()) do
+    if e.name == "womni-unm-cop" then entry = e end
+  end
+  H.assert_true(entry ~= nil and entry.action == "reap", "marked reap survived poll")
+
+  -- Idle poll does NOT rewrite state.json when nothing changed
+  local st_path = require("womni.config").store_path()
+  store.save()
+  local before_stat = vim.uv.fs_stat(st_path)
+  local before_ino = before_stat and before_stat.ino
+  review.audit()
+  local after_stat = vim.uv.fs_stat(st_path)
+  H.assert_eq(after_stat and after_stat.ino, before_ino, "idle audit did not rewrite state.json")
+
+  -- Disappeared row shows stale notice in popup
+  ctx_v.mock_server.sessions["womni-unm-cop"] = nil
+  review.audit()
+  local rbuf = vim.api.nvim_get_current_buf()
+  local rtxt = table.concat(vim.api.nvim_buf_get_lines(rbuf, 0, -1, false), "\n")
+  H.assert_contains(rtxt, "Notice:", "vanished row displays notice in Review popup")
+  review.close()
+
+  -- Cancelled Space picker closes cleanly without stalling
+  ctx_v.mock_server.sessions["womni-unm-cop2"] = {
+    name = "womni-unm-cop2",
+    created = 1700000002,
+    attached = 0,
+    pane_current_path = env_v.space_a,
+    pane_title = "",
+    pane_dead = false,
+    pane_dead_status = 0,
+    opts = {
+      ["@womni_owner"] = "1",
+      ["@womni_session_id"] = "unm-cop2",
+      ["@womni_space_id"] = sp.id,
+      ["@womni_run_id"] = "r-unm-cop2",
+      ["@womni_provider"] = "codex",
+      ["@womni_cwd"] = env_v.space_a,
+    },
+  }
+  review.open()
+  review.set_entry_action("womni-unm-cop2", "reconnect")
+  review.set_space_picker_fn(function(_e, cb) cb(nil) end)
+  review.apply_actions()
+  H.assert_false(review.is_open(), "Review closed cleanly when picker cancelled")
+end)
+
+H.test("pre-watcher SessionStart replayed on launch, offline Copilot gap replayed, and read-only attach refused", function()
+  local env_p = H.new_temp_env()
+  local ctx_p = H.setup_fresh_womni(env_p)
+  local sp = spaces.create_space("replay", env_p.space_a)
+
+  -- Write SessionStart inside create_session (before launch returns)
+  local srv_p, base_runner = H.new_mock_tmux(util)
+  require("womni.tmux").set_runner(function(argv)
+    local res = base_runner(argv)
+    for _, a in ipairs(argv) do
+      if a == "new-session" then
+        for i = 1, #argv - 1 do
+          if argv[i] == "-e" and vim.startswith(argv[i + 1], "WOMNI_RUN_ID=") then
+            local rid = argv[i + 1]:sub(#"WOMNI_RUN_ID=" + 1)
+            util.atomic_write_file(
+              journal.journal_path(rid),
+              vim.json.encode({ event_id = "early1", provider = "codex", run_id = rid, event = "SessionStart", native_id = "cid-early", ts = 100 }) .. "\n"
+            )
+          end
+        end
+      end
+    end
+    return res
+  end)
+  local s_early = terminal.start_session({ space = sp, provider = "codex" })
+  H.assert_eq(s_early.native_id, "cid-early", "SessionStart written before watcher replay appeared immediately")
+
+  -- Offline Copilot 1-of-2 then 2-of-2 permission.completed replay
+  local cop_dir = vim.fs.joinpath(env_p.copilot_dir, "cop-offline")
+  vim.fn.mkdir(cop_dir, "p")
+  local ev_path = vim.fs.joinpath(cop_dir, "events.jsonl")
+  local s_cop = terminal.start_session({ space = sp, provider = "copilot" })
+  s_cop.native_id = "cop-offline"
+  util.atomic_write_file(ev_path, table.concat({
+    vim.json.encode({ type = "permission.requested", ts = 10, data = { requestId = "q1", toolName = "bash" } }),
+    vim.json.encode({ type = "permission.requested", ts = 20, data = { requestId = "q2", toolName = "edit" } }),
+  }, "\n") .. "\n")
+  require("womni.providers.copilot").watch_session(s_cop)
+  H.assert_eq(s_cop.status, "needs_you")
+  store.save()
+
+  -- Simulate detach & offline completion of 1 of 2 requests
+  require("womni.providers.copilot").stop_watch(s_cop.id)
+  util.atomic_write_file(ev_path, util.read_file(ev_path) .. vim.json.encode({ type = "permission.completed", ts = 30, data = { requestId = "q1" } }) .. "\n")
+  require("womni.providers.copilot").watch_session(s_cop)
+  H.assert_eq(s_cop.status, "needs_you", "1 of 2 offline completion leaves Needs you")
+
+  -- Detach again & complete 2 of 2 requests
+  require("womni.providers.copilot").stop_watch(s_cop.id)
+  util.atomic_write_file(ev_path, util.read_file(ev_path) .. vim.json.encode({ type = "permission.completed", ts = 40, data = { requestId = "q2" } }) .. "\n")
+  require("womni.providers.copilot").watch_session(s_cop)
+  H.assert_eq(s_cop.status, "working", "2 of 2 offline completion clears Needs you")
+
+  -- Read-only session cannot be attached via attach_session, open_session, or triage
+  s_cop.attached_elsewhere = true
+  srv_p.sessions[s_cop.tmux_session].attached = 1
+  local b_att = terminal.attach_session(s_cop)
+  H.assert_eq(b_att, nil, "attach_session refused read-only session")
+  local ok_open = terminal.open_session(s_cop)
+  H.assert_false(ok_open, "open_session refused read-only session")
+
+  -- Once external client detaches, attach & stop recover immediately without waiting for a poll
+  srv_p.sessions[s_cop.tmux_session].attached = 0
+  local b_att2 = terminal.attach_session(s_cop)
+  H.assert_true(b_att2 ~= nil, "attach_session succeeds after external client detaches")
+  H.assert_false(s_cop.attached_elsewhere, "stale attached_elsewhere cleared")
+  H.assert_true(terminal.stop_session(s_cop), "stop_session succeeds after external client detaches")
+end)
+
 H.summary("test_recovery_audit")

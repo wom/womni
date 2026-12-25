@@ -81,6 +81,9 @@ def _passes_subagent_guard(provider, data, event_name):
 def _build_record(provider, run_id, data, event_name):
     native_id = _first_nonempty(data, "session_id", "sessionId", "conversationId", "conversation_id")
     turn_id = _first_nonempty(data, "turn_id", "turnId", "invocationId", "invocation_id")
+    tool_call = data.get("toolCall")
+    if not isinstance(tool_call, dict):
+        tool_call = data.get("tool_call")
     request_id = _first_nonempty(
         data,
         "request_id",
@@ -90,6 +93,11 @@ def _build_record(provider, run_id, data, event_name):
         "permission_request_id",
     )
     tool_name = _first_nonempty(data, "tool_name", "toolName")
+    if isinstance(tool_call, dict):
+        if tool_name is None:
+            tool_name = _first_nonempty(tool_call, "name", "tool_name", "toolName")
+        if request_id is None:
+            request_id = _first_nonempty(tool_call, "id", "toolCallId", "request_id")
     notification_type = _first_nonempty(data, "notification_type", "notificationType")
     termination_reason = _first_nonempty(data, "terminationReason", "termination_reason")
     fully_idle = data.get("fullyIdle")

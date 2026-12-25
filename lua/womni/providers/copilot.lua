@@ -113,11 +113,12 @@ function M.poll_events(sess)
   local path = M.events_path(sess.native_id)
   local w = watches[sess.id]
   if not w or w.path ~= path then
+    local start_offset = (type(sess.copilot_events_offset) == "number") and sess.copilot_events_offset or 0
     w = {
       handle = w and w.handle or nil,
       path = path,
       native_id = sess.native_id,
-      offset = 0,
+      offset = start_offset,
     }
     watches[sess.id] = w
   end
@@ -128,6 +129,7 @@ function M.poll_events(sess)
   end
   local stat = vim.uv.fs_fstat(fd)
   local size = stat and stat.size or 0
+  local prev_offset = w.offset
   if size < w.offset then
     w.offset = 0
   end
@@ -145,6 +147,7 @@ function M.poll_events(sess)
     return 0
   end
   w.offset = w.offset + last_nl
+  sess.copilot_events_offset = w.offset
   local chunk = data:sub(1, last_nl)
 
   local applied = 0
@@ -157,6 +160,9 @@ function M.poll_events(sess)
         end
       end
     end
+  end
+  if applied > 0 or w.offset ~= prev_offset then
+    store.save()
   end
   return applied
 end
@@ -199,11 +205,15 @@ function M.watch_session(sess, opts)
   end
 
   local initial_offset = 0
-  if opts.seek_eof then
+  local has_saved_offset = (not opts.reset_offset) and (type(sess.copilot_events_offset) == "number")
+  if has_saved_offset then
+    initial_offset = sess.copilot_events_offset
+  elseif opts.seek_eof then
     local stat = vim.uv.fs_stat(path)
     if stat and stat.size then
       initial_offset = stat.size
     end
+    sess.copilot_events_offset = initial_offset
   end
 
   local handle = vim.uv.new_fs_event()
@@ -230,7 +240,7 @@ function M.watch_session(sess, opts)
     M.stop_watch(sess.id)
     return false
   end
-  if not opts.seek_eof then
+  if has_saved_offset or not opts.seek_eof then
     M.poll_events(sess)
   end
   return true
@@ -241,18 +251,25 @@ function M.watched_native_id(session_id)
   return w and w.native_id or nil
 end
 
-function M.apply_event(sess, ev)
+function M.apply_event(sess, ev, opts)
   local ev_name = tostring(ev.event or "")
   local ts = tonumber(ev.ts) or util.now()
   local changed = false
+  local dry_run = opts and opts.dry_run
+  local has_pending = type(sess.pending_requests) == "table" and next(sess.pending_requests) ~= nil
 
   local lower = ev_name:lower()
   if ev.native_id and ev.native_id ~= "" and sess.native_id ~= ev.native_id then
     sess.native_id = ev.native_id
+    sess.copilot_events_offset = nil
+    sess.pending_requests = nil
+    has_pending = false
     changed = true
     -- Switch events.jsonl watcher when Copilot switches conversations (seek EOF on SessionStart)
-    M.watch_session(sess, { seek_eof = (lower == "sessionstart") })
-  elseif sess.native_id and (not watches[sess.id] or not watches[sess.id].handle) then
+    if not dry_run then
+      M.watch_session(sess, { seek_eof = (lower == "sessionstart"), reset_offset = true })
+    end
+  elseif not dry_run and sess.native_id and (not watches[sess.id] or not watches[sess.id].handle) then
     M.watch_session(sess, { seek_eof = (lower == "sessionstart") })
   end
   if lower == "sessionstart" then
@@ -260,24 +277,26 @@ function M.apply_event(sess, ev)
       status.transition(sess, "idle", { ts = ts })
       changed = true
     end
-  elseif lower == "userpromptsubmit" or lower == "pretooluse" then
-    if lower == "userpromptsubmit" then
-      sess.pending_requests = nil
-    end
+  elseif lower == "userpromptsubmit" then
+    sess.pending_requests = nil
     sess.active_request_id = nil
     status.transition(sess, "working", { ts = ts })
     changed = true
+  elseif lower == "pretooluse" then
+    if not has_pending then
+      sess.active_request_id = nil
+      status.transition(sess, "working", { ts = ts })
+      changed = true
+    end
   elseif lower == "posttooluse" or lower == "posttoolusefailure" then
-    if sess.status == "needs_you" then
+    if sess.status == "needs_you" and not has_pending then
       sess.active_request_id = nil
       status.transition(sess, "working", { ts = ts })
       changed = true
     end
   elseif lower == "permissionrequest" then
-    sess.active_request_id = ev.request_id
-    local reason = ev.tool_name and ("approve " .. ev.tool_name) or "permission required"
-    status.transition(sess, "needs_you", { ts = ts, reason = reason, source = "hook" })
-    changed = true
+    -- Copilot PermissionRequest fires before auto-approval decisions; wait for
+    -- Notification (permission_prompt/elicitation_dialog) or events.jsonl permission.requested.
   elseif lower == "notification" then
     local ntype = tostring(ev.notification_type or ""):lower()
     if ntype == "permission_prompt" or ntype == "elicitation_dialog" then
@@ -299,12 +318,14 @@ function M.apply_event(sess, ev)
 
   if changed then
     sess.updated_at = ts
-    store.notify()
+    if not dry_run then
+      store.notify()
+    end
   end
   return changed
 end
 
-function M.apply_title(_sess, _title)
+function M.apply_title(_sess, _title, _opts)
   return false
 end
 

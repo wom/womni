@@ -23,10 +23,11 @@ function M.resume_cmd(native_id, opts)
   return cmd, nil
 end
 
-function M.apply_event(sess, ev)
+function M.apply_event(sess, ev, opts)
   local ev_name = tostring(ev.event or "")
   local ts = tonumber(ev.ts) or util.now()
   local changed = false
+  local dry_run = opts and opts.dry_run
 
   if ev.native_id and ev.native_id ~= "" then
     if not sess.native_id or sess.native_id == "" or ev_name == "SessionStart" then
@@ -54,8 +55,8 @@ function M.apply_event(sess, ev)
     local reason = ev.tool_name and ("approve " .. ev.tool_name) or "permission required"
     status.transition(sess, "needs_you", { ts = ts, reason = reason, source = "hook" })
     changed = true
-  elseif ev_name == "PostToolUse" then
-    -- Tool completed after approval/execution; back to working until Stop
+  elseif ev_name == "PostToolUse" or ev_name == "PostToolUseFailure" then
+    -- Tool completed/failed/denied after approval/execution; back to working until Stop
     if sess.status == "needs_you" then
       sess.active_request_id = nil
       status.transition(sess, "working", { ts = ts })
@@ -77,12 +78,14 @@ function M.apply_event(sess, ev)
 
   if changed then
     sess.updated_at = ts
-    store.notify()
+    if not dry_run then
+      store.notify()
+    end
   end
   return changed
 end
 
-function M.apply_title(_sess, _title)
+function M.apply_title(_sess, _title, _opts)
   return false
 end
 

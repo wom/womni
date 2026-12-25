@@ -212,7 +212,7 @@ function M.create_session(opts)
   table.insert(argv, name)
   if opts.cwd and opts.cwd ~= "" then
     table.insert(argv, "-c")
-    table.insert(argv, opts.cwd)
+    table.insert(argv, escape_tmux_arg(opts.cwd))
   end
   if opts.cols and opts.rows then
     table.insert(argv, "-x")
@@ -225,7 +225,17 @@ function M.create_session(opts)
   for _, key in ipairs({ "WOMNI_RUN_ID", "WOMNI_JOURNAL_DIR", "WOMNI_SESSION_ID", "WOMNI_PROVIDER" }) do
     if env[key] ~= nil and env[key] ~= "" then
       table.insert(argv, "-e")
-      table.insert(argv, key .. "=" .. tostring(env[key]))
+      table.insert(argv, escape_tmux_arg(key .. "=" .. tostring(env[key])))
+    end
+  end
+  for _, key in ipairs({ "PATH", "SSH_AUTH_SOCK" }) do
+    local val = env[key]
+    if val == nil then
+      val = vim.env[key]
+    end
+    if type(val) == "string" and val ~= "" then
+      table.insert(argv, "-e")
+      table.insert(argv, escape_tmux_arg(key .. "=" .. val))
     end
   end
 
@@ -383,9 +393,9 @@ function M.inspect_session(tmux_name)
   return { exists = false }, nil
 end
 
-function M.owns_client(tmux_name, client_pid, client_tty)
-  if not tmux_name or not client_pid then
-    return false
+function M.list_clients(tmux_name)
+  if not tmux_name or tmux_name == "" then
+    return {}, nil
   end
   local argv = base_argv()
   table.insert(argv, "list-clients")
@@ -395,14 +405,36 @@ function M.owns_client(tmux_name, client_pid, client_tty)
   table.insert(argv, "#{client_pid} #{client_name}")
   local res = run(argv)
   if res.code ~= 0 then
+    if is_no_server_error(res.stderr, res.code) or is_no_session_error(res.stderr) then
+      return {}, nil
+    end
+    return nil, (res.stderr ~= "" and vim.trim(res.stderr) or ("tmux list-clients failed with code " .. tostring(res.code)))
+  end
+  local clients = {}
+  for _, line in ipairs(vim.split(res.stdout or "", "\n", { plain = true })) do
+    local trimmed = vim.trim(line)
+    if trimmed ~= "" then
+      local pid_str, name = trimmed:match("^(%d+)%s+(.+)$")
+      if pid_str then
+        table.insert(clients, { pid = tonumber(pid_str), name = name })
+      end
+    end
+  end
+  return clients, nil
+end
+
+function M.owns_client(tmux_name, client_pid, client_tty)
+  if not tmux_name or not client_pid then
     return false
   end
-  local trimmed = vim.trim(res.stdout or "")
-  if client_tty and client_tty ~= "" then
-    return trimmed == (tostring(client_pid) .. " " .. tostring(client_tty))
+  local clients = M.list_clients(tmux_name)
+  if not clients or #clients ~= 1 then
+    return false
   end
-  local pid_match = trimmed:match("^(%d+)%s+")
-  return pid_match ~= nil and tonumber(pid_match) == tonumber(client_pid)
+  if client_tty and client_tty ~= "" then
+    return clients[1].pid == tonumber(client_pid) and clients[1].name == tostring(client_tty)
+  end
+  return clients[1].pid == tonumber(client_pid)
 end
 
 local function is_safe_id(val)

@@ -58,7 +58,7 @@ function M.resume_cmd(provider_name, native_id, opts)
   return adapter.resume_cmd(native_id, merged)
 end
 
-function M.apply_event(sess, ev)
+function M.apply_event(sess, ev, opts)
   if not sess or not ev then
     return false
   end
@@ -69,15 +69,15 @@ function M.apply_event(sess, ev)
     return false
   end
   local adapter = M.get(sess.provider)
-  return adapter.apply_event(sess, ev)
+  return adapter.apply_event(sess, ev, opts)
 end
 
-function M.apply_title(sess, title)
+function M.apply_title(sess, title, opts)
   if not sess then
     return false
   end
   local adapter = M.get(sess.provider)
-  return adapter.apply_title(sess, title)
+  return adapter.apply_title(sess, title, opts)
 end
 
 function M.on_session_live(sess, opts)

@@ -124,10 +124,26 @@ function M.new_space(name, dir)
   end)
 end
 
+local function ensure_audit_and_poll()
+  local first_audit = not store.state.audit_done
+  local audit_res = nil
+  if first_audit then
+    audit_res = review.audit()
+    if store.state.active_space_id and store.get_space(store.state.active_space_id) then
+      spaces.switch_space(store.state.active_space_id)
+    end
+  end
+  review.start_poll_timer()
+  return first_audit, audit_res
+end
+
 function M.start_provider(provider, cwd)
   local sp = store.get_active_space()
   if not sp then
     sp = spaces.create_space(vim.fs.basename(cwd or vim.fn.getcwd()), cwd or vim.fn.getcwd())
+  end
+  if not sp then
+    return nil, "could not create space"
   end
   local sess, err = terminal.start_session({
     space = sp,
@@ -136,7 +152,9 @@ function M.start_provider(provider, cwd)
   })
   if not sess and err then
     vim.notify("womni: " .. tostring(err), vim.log.levels.ERROR)
+    return nil, err
   end
+  ensure_audit_and_poll()
   return sess, err
 end
 
@@ -195,7 +213,10 @@ function M.rename_space(space_id, new_name)
       return
     end
     sp.name = trimmed
-    store.save()
+    local ok_save, save_err = store.save()
+    if not ok_save then
+      vim.notify("womni: failed to save renamed Space: " .. tostring(save_err), vim.log.levels.ERROR)
+    end
     store.notify()
   end
   if new_name ~= nil then
@@ -225,7 +246,10 @@ function M.set_space_dir(space_id, new_dir)
     if sp.tabpage and vim.api.nvim_tabpage_is_valid(sp.tabpage) then
       spaces.set_tab_tcd(sp.tabpage, clean_dir)
     end
-    store.save()
+    local ok_save, save_err = store.save()
+    if not ok_save then
+      vim.notify("womni: failed to save Space directory: " .. tostring(save_err), vim.log.levels.ERROR)
+    end
     store.notify()
     return true
   end
@@ -249,50 +273,105 @@ function M.delete_space(space_id, opts)
     local live_count = 0
     local stopped_count = 0
     local blocked = false
+    local blocked_reason = nil
     for _, sess in ipairs(sessions) do
       if sess.status == "stopped" then
         stopped_count = stopped_count + 1
       else
         live_count = live_count + 1
-        if sess.attached_elsewhere or sess.uncertain_owner then
+        local ok_own, own_err = terminal.verify_live_ownership(sess)
+        if not ok_own then
           blocked = true
+          blocked_reason = blocked_reason or own_err
         end
       end
     end
-    return sessions, live_count, stopped_count, blocked
+    return sessions, live_count, stopped_count, blocked, blocked_reason
   end
 
-  local _, live_count, stopped_count, blocked = inspect_sessions()
+  local _, live_count, stopped_count, blocked, blocked_reason = inspect_sessions()
   if blocked then
     vim.notify(
-      string.format("womni: cannot delete Space '%s': contains session(s) attached elsewhere or with uncertain ownership", sp.name),
+      string.format("womni: cannot delete Space '%s': %s", sp.name, tostring(blocked_reason or "contains session(s) attached elsewhere or with uncertain ownership")),
       vim.log.levels.WARN
     )
     return false
   end
 
   local function do_delete()
-    local sessions, _, _, still_blocked = inspect_sessions()
+    local sessions, _, _, still_blocked, still_reason = inspect_sessions()
     if still_blocked then
       vim.notify(
-        string.format("womni: cannot delete Space '%s': contains session(s) attached elsewhere or with uncertain ownership", sp.name),
+        string.format("womni: cannot delete Space '%s': %s", sp.name, tostring(still_reason or "contains session(s) attached elsewhere or with uncertain ownership")),
         vim.log.levels.WARN
       )
       return false
     end
 
+    local stopped_names = {}
     for _, sess in ipairs(sessions) do
       if sess.status ~= "stopped" then
         local ok, err = terminal.stop_session(sess)
         if not ok then
-          vim.notify("womni: failed to stop session in Space '" .. sp.name .. "': " .. tostring(err), vim.log.levels.ERROR)
+          store.save()
+          local detail = ""
+          if #stopped_names > 0 then
+            detail = " (already stopped: " .. table.concat(stopped_names, ", ") .. ")"
+          end
+          vim.notify(
+            string.format(
+              "womni: failed to stop session in Space '%s': %s%s; Space and saved rows retained",
+              sp.name,
+              tostring(err),
+              detail
+            ),
+            vim.log.levels.ERROR
+          )
           return false
         end
+        table.insert(stopped_names, sess.label or sess.provider or sess.id)
       end
     end
 
+    local saved_sessions = vim.deepcopy(sessions)
     for _, sess in ipairs(sessions) do
-      terminal.forget_session(sess)
+      local ok_f, ferr = terminal.forget_session(sess)
+      if not ok_f then
+        vim.notify(
+          string.format("womni: failed to forget session in Space '%s': %s; Space retained", sp.name, tostring(ferr)),
+          vim.log.levels.ERROR
+        )
+        return false
+      end
+    end
+
+    local sp_name = sp.name
+    local sp_idx = nil
+    for i, candidate in ipairs(store.state.spaces) do
+      if candidate.id == sp.id then
+        sp_idx = i
+        break
+      end
+    end
+    local prev_active = store.state.active_space_id
+    store.remove_space(sp.id)
+    local ok_save, save_err = store.save()
+    if not ok_save then
+      -- Restore Space in memory (and notify) without closing its tabpage
+      if sp_idx and sp_idx <= #store.state.spaces + 1 then
+        table.insert(store.state.spaces, sp_idx, sp)
+      else
+        table.insert(store.state.spaces, sp)
+      end
+      store.state.active_space_id = prev_active
+      for _, s_restore in ipairs(saved_sessions) do
+        if not store.get_session(s_restore.id) then
+          store.state.sessions[s_restore.id] = s_restore
+        end
+      end
+      store.notify()
+      vim.notify("womni: failed to commit Space deletion for '" .. sp_name .. "': " .. tostring(save_err), vim.log.levels.ERROR)
+      return false
     end
 
     local origin = status.get_triage_origin()
@@ -300,29 +379,46 @@ function M.delete_space(space_id, opts)
       status.clear_triage()
     end
 
+    local cur_tab = vim.api.nvim_get_current_tabpage()
+    local deleting_active = (sp.tabpage ~= nil and sp.tabpage == cur_tab)
+      or (prev_active == sp.id and (not sp.tabpage or not vim.api.nvim_tabpage_is_valid(sp.tabpage)))
+
     local next_sp = nil
-    for _, candidate in ipairs(store.state.spaces) do
-      if candidate.id ~= sp.id then
-        next_sp = candidate
-        break
+    if deleting_active then
+      for _, candidate in ipairs(store.state.spaces) do
+        if candidate.id ~= sp.id then
+          next_sp = candidate
+          break
+        end
+      end
+      if next_sp and (not next_sp.tabpage or not vim.api.nvim_tabpage_is_valid(next_sp.tabpage)) and #vim.api.nvim_list_tabpages() == 1 then
+        spaces.ensure_tabpage(next_sp)
       end
     end
 
-    local sp_name = sp.name
-    store.remove_space(sp.id)
     spaces.close_space_tabpage(sp, {
       with_closing_guard = sidebar.with_closing_guard,
       switch_to_space_id = next_sp and next_sp.id or nil,
     })
 
-    if next_sp then
+    if deleting_active and next_sp then
       spaces.switch_space(next_sp.id)
+      if sidebar.is_open() then
+        sidebar.sync_tab(vim.api.nvim_get_current_tabpage())
+      end
+    elseif not deleting_active then
+      -- Restore active_space_id to current tab's Space if it was somehow changed by remove_space
+      local cur_sp = store.get_space_by_tabpage(vim.api.nvim_get_current_tabpage())
+      if cur_sp then
+        store.state.active_space_id = cur_sp.id
+      elseif prev_active and prev_active ~= sp.id and store.get_space(prev_active) then
+        store.state.active_space_id = prev_active
+      end
       if sidebar.is_open() then
         sidebar.sync_tab(vim.api.nvim_get_current_tabpage())
       end
     end
 
-    store.save()
     store.notify()
     if sidebar.is_open() then
       sidebar.render()
@@ -372,7 +468,10 @@ function M.rename_session(session_id, label)
     end
     sess.label = (new_label ~= "") and new_label or nil
     sess.updated_at = util.now()
-    store.save()
+    local ok_save, save_err = store.save()
+    if not ok_save then
+      vim.notify("womni: failed to save session label: " .. tostring(save_err), vim.log.levels.ERROR)
+    end
     store.notify()
   end
   if label ~= nil then
@@ -384,20 +483,16 @@ function M.rename_session(session_id, label)
 end
 
 function M.toggle_sidebar()
+  local was_open = sidebar.is_open()
   sidebar.toggle()
+  if not was_open and sidebar.is_open() then
+    ensure_audit_and_poll()
+  end
 end
 
 function M.focus_sidebar()
-  local first_audit = not store.state.audit_done
-  local audit_res = nil
-  if first_audit then
-    audit_res = review.audit()
-    if store.state.active_space_id and store.get_space(store.state.active_space_id) then
-      spaces.switch_space(store.state.active_space_id)
-    end
-  end
+  local first_audit, audit_res = ensure_audit_and_poll()
   sidebar.open({ focus = true })
-  review.start_poll_timer()
   if first_audit and audit_res and audit_res.entries and #audit_res.entries > 0 then
     review.open({ skip_audit = true })
   end
@@ -411,8 +506,10 @@ function M.open_review(opts)
   return review.open(opts)
 end
 
-function M.scrollback()
-  local buf, err = terminal.open_scrollback()
+function M.scrollback(session_id)
+  local sess = session_id and store.get_session(session_id)
+    or store.get_session_by_bufnr(vim.api.nvim_get_current_buf())
+  local buf, err = terminal.open_scrollback(sess)
   if not buf and err then
     vim.notify("womni: " .. tostring(err), vim.log.levels.WARN)
   end

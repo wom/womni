@@ -4,8 +4,8 @@ Standalone Neovim Lua plugin for managing concurrent **Codex**, **Copilot**, and
 
 ## Requirements
 
-- Neovim >= 0.10
-- `tmux` >= 3.3 (`3.2` works without `allow-passthrough` OSC 0/2 passthrough)
+- Neovim >= 0.11
+- `tmux` >= 3.3
 - `python3` (for `bin/womni-report`)
 
 ## Setup

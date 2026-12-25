@@ -122,6 +122,8 @@ local function register_commands()
     local existing = store.get_space_by_name(name)
     if existing and not dir then
       actions.select_space(existing.id)
+    elseif existing and dir then
+      vim.notify("womni: Space already exists: " .. name .. " (use :WomniSpaceDir to change its directory)", vim.log.levels.WARN)
     else
       actions.new_space(name, dir)
     end
@@ -348,8 +350,10 @@ local function register_autocmds()
     group = augroup,
     callback = function()
       review.stop_poll_timer()
-      spaces.snapshot_all()
-      store.save()
+      if not store.is_unreadable() then
+        spaces.snapshot_all()
+        store.save()
+      end
       journal.stop()
       providers.stop_all_watches()
     end,
@@ -389,7 +393,13 @@ function M.setup(opts)
     store.state.sidebar_width = opts.sidebar_width
   end
   -- Load persisted store quietly if it exists (never creating dirs or mutating files on startup)
-  pcall(store.load)
+  store.load()
+  if store.is_unreadable() then
+    vim.notify(
+      "womni: state file unreadable (" .. tostring(store.load_error()) .. "); saves paused to preserve file",
+      vim.log.levels.ERROR
+    )
+  end
   wire_callbacks()
   register_commands()
   register_keymaps()

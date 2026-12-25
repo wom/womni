@@ -28,10 +28,30 @@ end
 
 M.state = empty_state()
 local baseline = nil
+local state_unreadable = false
+local load_error = nil
+
+function M.is_unreadable()
+  return state_unreadable
+end
+
+function M.load_error()
+  return load_error
+end
+
+function M.is_dirty()
+  if baseline == nil then
+    local cur = M.serialize()
+    return #cur.spaces > 0 or next(cur.sessions) ~= nil or cur.active_space_id ~= nil
+  end
+  return not vim.deep_equal(M.serialize(), baseline)
+end
 
 function M.reset()
   M.state = empty_state()
   baseline = nil
+  state_unreadable = false
+  load_error = nil
   M.notify()
 end
 
@@ -89,6 +109,8 @@ local function serialize_session(sess)
     last_turn_id = sess.last_turn_id,
     active_request_id = sess.active_request_id,
     journal_offset = tonumber(sess.journal_offset) or 0,
+    copilot_events_offset = type(sess.copilot_events_offset) == "number" and sess.copilot_events_offset or nil,
+    pending_requests = type(sess.pending_requests) == "table" and next(sess.pending_requests) ~= nil and vim.deepcopy(sess.pending_requests) or nil,
   }
 end
 
@@ -160,7 +182,11 @@ local function acquire_lock(lock_path)
   return false, "could not acquire state lock: " .. lock_path
 end
 
-function M.save(path)
+function M.save(path, opts)
+  opts = opts or {}
+  if state_unreadable and not opts.force then
+    return false, "refusing to overwrite unreadable state file: " .. tostring(load_error)
+  end
   local target = path or config.store_path()
   local cur_ser = M.serialize()
   local parent = vim.fs.dirname(target)
@@ -176,12 +202,20 @@ function M.save(path)
   end
 
   local ok_all, write_ok, write_err = pcall(function()
-    local disk = util.read_json(target)
+    local disk = nil
+    if util.file_exists(target) then
+      local parsed, rerr = util.read_json(target)
+      if type(parsed) ~= "table" then
+        return false, "refusing to overwrite unreadable state file: " .. tostring(rerr or "invalid store JSON")
+      end
+      disk = parsed
+    end
     local merged = cur_ser
-    if type(disk) == "table" and baseline ~= nil then
+    if type(disk) == "table" then
+      local base = baseline or { spaces = {}, sessions = {}, collapsed_groups = {} }
       -- 3-way merge spaces
       local disk_spaces = index_spaces_by_id(disk.spaces)
-      local base_spaces = index_spaces_by_id(baseline.spaces)
+      local base_spaces = index_spaces_by_id(base.spaces)
       local cur_spaces = index_spaces_by_id(cur_ser.spaces)
       local merged_space_map = {}
       local order = {}
@@ -205,6 +239,9 @@ function M.save(path)
         if csp == nil and bsp ~= nil then
           -- deleted locally
           merged_space_map[id] = nil
+        elseif dsp == nil and bsp ~= nil then
+          -- deleted remotely
+          merged_space_map[id] = nil
         elseif csp ~= nil and dsp ~= nil then
           merged_space_map[id] = merge_fields(dsp, bsp, csp)
         elseif csp ~= nil then
@@ -215,15 +252,17 @@ function M.save(path)
         end
       end
       local out_spaces = {}
+      local out_space_ids = {}
       for _, id in ipairs(order) do
         if merged_space_map[id] then
           table.insert(out_spaces, merged_space_map[id])
+          out_space_ids[id] = true
         end
       end
 
       -- 3-way merge sessions
       local disk_sessions = type(disk.sessions) == "table" and disk.sessions or {}
-      local base_sessions = type(baseline.sessions) == "table" and baseline.sessions or {}
+      local base_sessions = type(base.sessions) == "table" and base.sessions or {}
       local cur_sessions = cur_ser.sessions or {}
       local out_sessions = {}
       for id, ds in pairs(disk_sessions) do
@@ -239,7 +278,12 @@ function M.save(path)
       for id, cs in pairs(cur_sessions) do
         local ds = disk_sessions[id]
         local bs = base_sessions[id]
-        if ds ~= nil and bs ~= nil and ds.run_id ~= bs.run_id and cs.run_id == bs.run_id then
+        if ds == nil and bs ~= nil then
+          -- deleted remotely (keep only if this instance started a new run)
+          if cs.run_id ~= bs.run_id then
+            out_sessions[id] = vim.deepcopy(cs)
+          end
+        elseif ds ~= nil and bs ~= nil and ds.run_id ~= bs.run_id and cs.run_id == bs.run_id then
           -- another instance superseded the run_id; keep disk run
           out_sessions[id] = vim.deepcopy(ds)
         elseif ds ~= nil then
@@ -249,18 +293,51 @@ function M.save(path)
         end
       end
 
+      -- Referential integrity under lock: ensure every surviving session has an existing Space
+      for _, sess in pairs(out_sessions) do
+        local sid = sess.space_id
+        if sid and not out_space_ids[sid] then
+          local restored = cur_spaces[sid] or disk_spaces[sid] or base_spaces[sid]
+          if restored then
+            restored = vim.deepcopy(restored)
+          else
+            local cwd = sess.cwd or vim.fn.getcwd()
+            restored = {
+              id = sid,
+              name = vim.fs.basename(cwd),
+              dir = cwd,
+              collapsed = false,
+              created_at = sess.created_at or util.now(),
+            }
+          end
+          table.insert(out_spaces, restored)
+          out_space_ids[sid] = true
+        end
+      end
+
+      local active_id
+      if baseline ~= nil and not vim.deep_equal(cur_ser.active_space_id, base.active_space_id) then
+        active_id = cur_ser.active_space_id
+      elseif disk.active_space_id ~= nil then
+        active_id = disk.active_space_id
+      else
+        active_id = cur_ser.active_space_id
+      end
+      if active_id and not out_space_ids[active_id] then
+        active_id = out_spaces[1] and out_spaces[1].id or nil
+      end
+
       merged = {
         version = SCHEMA_VERSION,
         spaces = out_spaces,
         sessions = out_sessions,
-        active_space_id = not vim.deep_equal(cur_ser.active_space_id, baseline.active_space_id)
-          and cur_ser.active_space_id or disk.active_space_id,
-        sidebar_view = not vim.deep_equal(cur_ser.sidebar_view, baseline.sidebar_view)
-          and cur_ser.sidebar_view or disk.sidebar_view,
-        sidebar_width = not vim.deep_equal(cur_ser.sidebar_width, baseline.sidebar_width)
-          and cur_ser.sidebar_width or disk.sidebar_width,
-        collapsed_groups = merge_fields(disk.collapsed_groups, baseline.collapsed_groups, cur_ser.collapsed_groups),
-        unmatched_collapsed = (cur_ser.unmatched_collapsed ~= baseline.unmatched_collapsed)
+        active_space_id = active_id,
+        sidebar_view = (baseline ~= nil and not vim.deep_equal(cur_ser.sidebar_view, base.sidebar_view))
+          and cur_ser.sidebar_view or (disk.sidebar_view or cur_ser.sidebar_view),
+        sidebar_width = (baseline ~= nil and not vim.deep_equal(cur_ser.sidebar_width, base.sidebar_width))
+          and cur_ser.sidebar_width or (disk.sidebar_width or cur_ser.sidebar_width),
+        collapsed_groups = merge_fields(disk.collapsed_groups, base.collapsed_groups, cur_ser.collapsed_groups),
+        unmatched_collapsed = (baseline ~= nil and cur_ser.unmatched_collapsed ~= base.unmatched_collapsed)
           and cur_ser.unmatched_collapsed or (disk.unmatched_collapsed == true),
       }
     end
@@ -291,7 +368,9 @@ function M.refresh(path)
   end
   local disk, err = util.read_json(target)
   if type(disk) ~= "table" then
-    return false, err or "invalid store JSON"
+    state_unreadable = true
+    load_error = tostring(err or "invalid store JSON")
+    return false, load_error
   end
   if baseline == nil then
     return M.load(target)
@@ -334,6 +413,9 @@ function M.refresh(path)
     local bsp = base_spaces[sp.id]
     if bsp and not disk_spaces[sp.id] and vim.deep_equal(serialize_space(sp), bsp) then
       table.remove(M.state.spaces, i)
+      if M.state.active_space_id == sp.id then
+        M.state.active_space_id = M.state.spaces[1] and M.state.spaces[1].id or nil
+      end
       changed = true
     end
   end
@@ -376,11 +458,18 @@ function M.refresh(path)
         uncertain_owner = false,
         seen_event_ids = {},
         journal_offset = tonumber(ds.journal_offset) or 0,
+        copilot_events_offset = type(ds.copilot_events_offset) == "number" and ds.copilot_events_offset or nil,
+        pending_requests = type(ds.pending_requests) == "table" and vim.deepcopy(ds.pending_requests) or nil,
       }
       changed = true
     elseif ls and bs then
       if ds.run_id ~= bs.run_id and ls.run_id == bs.run_id then
         -- Superseded run: adopt run metadata together
+        for k, _ in pairs(bs) do
+          if ds[k] == nil then
+            ls[k] = nil
+          end
+        end
         for k, v in pairs(ds) do
           ls[k] = vim.deepcopy(v)
         end
@@ -392,6 +481,13 @@ function M.refresh(path)
         for k, dv in pairs(ds) do
           if vim.deep_equal(cs[k], bs[k]) and not vim.deep_equal(dv, bs[k]) then
             ls[k] = vim.deepcopy(dv)
+            changed = true
+          end
+        end
+        -- Clear fields removed on disk when unchanged locally
+        for k, bv in pairs(bs) do
+          if ds[k] == nil and vim.deep_equal(cs[k], bv) then
+            ls[k] = nil
             changed = true
           end
         end
@@ -415,12 +511,27 @@ end
 
 function M.load(path)
   local target = path or config.store_path()
+  local stat, stat_err, stat_code = vim.uv.fs_stat(target)
+  if not stat then
+    if stat_code == "ENOENT" or (type(stat_err) == "string" and stat_err:find("ENOENT", 1, true)) then
+      state_unreadable = false
+      load_error = nil
+      return false, stat_err
+    end
+    state_unreadable = true
+    load_error = tostring(stat_err or "stat failed")
+    return false, load_error
+  end
   local data, err = util.read_json(target)
   if not data then
-    return false, err
+    state_unreadable = true
+    load_error = tostring(err or "json decode failed")
+    return false, load_error
   end
   if type(data) ~= "table" then
-    return false, "invalid store data"
+    state_unreadable = true
+    load_error = "invalid store data"
+    return false, load_error
   end
   local fresh = empty_state()
   fresh.version = data.version or SCHEMA_VERSION
@@ -477,6 +588,8 @@ function M.load(path)
           uncertain_owner = false,
           seen_event_ids = {},
           journal_offset = tonumber(sess.journal_offset) or 0,
+          copilot_events_offset = type(sess.copilot_events_offset) == "number" and sess.copilot_events_offset or nil,
+          pending_requests = type(sess.pending_requests) == "table" and vim.deepcopy(sess.pending_requests) or nil,
         }
       end
     end
@@ -495,6 +608,8 @@ function M.load(path)
   end
   fresh.active_space_id = data.active_space_id
   M.state = fresh
+  state_unreadable = false
+  load_error = nil
   baseline = vim.deepcopy(M.serialize())
   M.notify()
   return true, nil
@@ -615,6 +730,8 @@ function M.add_session(sess)
     uncertain_owner = sess.uncertain_owner == true,
     seen_event_ids = sess.seen_event_ids or {},
     journal_offset = sess.journal_offset or 0,
+    copilot_events_offset = sess.copilot_events_offset,
+    pending_requests = sess.pending_requests,
   }
   M.state.sessions[sid] = record
   M.notify()

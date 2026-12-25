@@ -369,6 +369,12 @@ H.test("WomniSetupHooks is idempotent and preserves existing user and herdr hook
   H.assert_true(agy.herdr ~= nil, "herdr bucket preserved")
   H.assert_true(agy.womni ~= nil, "womni bucket added")
   H.assert_eq(agy.womni.PreToolUse[1].matcher, "ask_question", "ask_question matcher set")
+  H.assert_eq(agy.womni.PostToolUse[1].matcher, "ask_question", "PostToolUse matcher set")
+  H.assert_eq(agy.womni.SessionStart[1].type, "command", "SessionStart uses flat handler array")
+  H.assert_eq(agy.womni.PreInvocation[1].type, "command", "PreInvocation uses flat handler array")
+  H.assert_eq(agy.womni.PostInvocation[1].type, "command", "PostInvocation uses flat handler array")
+  H.assert_eq(agy.womni.Stop[1].type, "command", "Stop uses flat handler array")
+  H.assert_true(codex.hooks.PostToolUseFailure ~= nil, "Codex PostToolUseFailure registered")
 
   local status_chk = hooks.check_hooks()
   H.assert_true(status_chk.codex.installed)
@@ -396,6 +402,112 @@ H.test("checkhealth womni runs cleanly without errors", function()
     require("womni.health").check()
   end)
   H.assert_true(ok, "health check failed: " .. tostring(err))
+end)
+
+H.test("agy toolCall ask_question via womni-report and title needs_you precedence", function()
+  local run_id = "r_agy_toolcall"
+  local r1 = run_reporter({ "--provider", "agy", "--event", "PreToolUse" }, vim.json.encode({
+    hookEventName = "PreToolUse",
+    conversationId = "agy-tc-1",
+    toolCall = { id = "call_99", name = "ask_question", args = { question = "hi?" } },
+  }), {
+    WOMNI_RUN_ID = run_id,
+    WOMNI_JOURNAL_DIR = env.journal_dir,
+  })
+  H.assert_eq(r1.code, 0)
+  local raw = util.read_file(journal.journal_path(run_id))
+  H.assert_contains(raw, '"tool_name":"ask_question"')
+  H.assert_contains(raw, '"request_id":"call_99"')
+
+  local sp = store.get_space_by_name("proj")
+  local sess = terminal.start_session({ space = sp, provider = "agy" })
+  local ev = vim.json.decode(vim.trim(raw))
+  ev.run_id = sess.run_id
+  require("womni.providers").apply_event(sess, ev)
+  H.assert_eq(sess.status, "needs_you", "nested toolCall ask_question enters needs_you")
+  H.assert_eq(sess.active_request_id, "call_99")
+  require("womni.providers").apply_event(sess, { event = "PostToolUse", run_id = sess.run_id, tool_name = "ask_question", ts = 300 })
+  H.assert_eq(sess.status, "working", "PostToolUse clears hook needs_you")
+
+  -- Title-triggered needs_you survives PreInvocation, other PreToolUse, and Stop(fullyIdle=false)
+  terminal.handle_term_request(sess.bufnr, "\27]2;1 needs you · waiting\7")
+  H.assert_eq(sess.status, "needs_you")
+  H.assert_eq(sess.needs_you_source, "title")
+  require("womni.providers").apply_event(sess, { event = "PreInvocation", run_id = sess.run_id, ts = 301 })
+  H.assert_eq(sess.status, "needs_you", "PreInvocation did not clobber title needs_you")
+  require("womni.providers").apply_event(sess, { event = "PreToolUse", run_id = sess.run_id, tool_name = "read_file", ts = 302 })
+  H.assert_eq(sess.status, "needs_you", "non-ask_question PreToolUse did not clobber title needs_you")
+  require("womni.providers").apply_event(sess, { event = "Stop", run_id = sess.run_id, fully_idle = false, ts = 303 })
+  H.assert_eq(sess.status, "needs_you", "Stop(fullyIdle=false) did not clobber title needs_you")
+  terminal.handle_term_request(sess.bufnr, "\27]2;agy · done\7")
+  H.assert_eq(sess.status, "working", "pre_title_status preserved as working")
+end)
+
+H.test("Copilot setup merges custom hooks, refuses malformed JSON, skips raw PermissionRequest, and Codex PostToolUseFailure", function()
+  local custom_cop = vim.fs.joinpath(env.hooks_dir, "custom_copilot.json")
+  util.atomic_write_json(custom_cop, {
+    version = 1,
+    hooks = {
+      Stop = { { type = "command", bash = "my-custom-copilot-hook", command = "my-custom-copilot-hook" } },
+    },
+  })
+  H.assert_true(hooks.setup_copilot(custom_cop))
+  H.assert_true(hooks.setup_copilot(custom_cop))
+  local parsed = util.read_json(custom_cop)
+  H.assert_eq(#parsed.hooks.Stop, 2, "custom hook + 1 womni hook (idempotent)")
+  H.assert_eq(parsed.hooks.Stop[1].bash, "my-custom-copilot-hook")
+
+  local bad_cop = vim.fs.joinpath(env.hooks_dir, "bad_copilot.json")
+  util.atomic_write_file(bad_cop, "{ broken")
+  local ok_bad, err_bad = hooks.setup_copilot(bad_cop)
+  H.assert_false(ok_bad)
+  H.assert_contains(err_bad, "refusing to overwrite")
+  H.assert_eq(util.read_file(bad_cop), "{ broken")
+
+  local sp = store.get_space_by_name("proj")
+  local s_cop = terminal.start_session({ space = sp, provider = "copilot" })
+  s_cop.status = "working"
+  require("womni.providers").apply_event(s_cop, { event = "PermissionRequest", run_id = s_cop.run_id, tool_name = "bash", ts = 400 })
+  H.assert_eq(s_cop.status, "working", "raw PermissionRequest does not prematurely set needs_you")
+  s_cop.pending_requests = { ["r1"] = 401 }
+  s_cop.status = "needs_you"
+  require("womni.providers").apply_event(s_cop, { event = "PreToolUse", run_id = s_cop.run_id, ts = 402 })
+  require("womni.providers").apply_event(s_cop, { event = "PostToolUse", run_id = s_cop.run_id, ts = 403 })
+  H.assert_eq(s_cop.status, "needs_you", "Pre/PostToolUse respect pending_requests")
+  require("womni.providers").apply_event(s_cop, { event = "Notification", notification_type = "permission_prompt", run_id = s_cop.run_id, ts = 404 })
+  H.assert_eq(s_cop.status, "needs_you", "Notification permission_prompt sets needs_you")
+
+  local s_codex = terminal.start_session({ space = sp, provider = "codex" })
+  require("womni.providers").apply_event(s_codex, { event = "PermissionRequest", run_id = s_codex.run_id, tool_name = "bash", ts = 410 })
+  H.assert_eq(s_codex.status, "needs_you")
+  require("womni.providers").apply_event(s_codex, { event = "PostToolUseFailure", run_id = s_codex.run_id, ts = 411 })
+  H.assert_eq(s_codex.status, "working", "Codex PostToolUseFailure clears needs_you")
+end)
+
+H.test("next_needs_you cycles and set_tab_tcd does not acknowledge background Done", function()
+  for _, s in ipairs(store.all_sessions()) do
+    s.status = "idle"
+    s.needs_you_since = nil
+  end
+  local sp1 = store.get_space_by_name("proj")
+  local sp2 = store.get_space_by_name("other")
+  spaces.switch_space(sp2.id)
+  local bg_done = terminal.start_session({ space = sp2, provider = "codex" })
+  bg_done.status = "done"
+  bg_done.done_since = 100
+  spaces.switch_space(sp1.id)
+  spaces.set_tab_tcd(sp2.tabpage, env.space_b)
+  H.assert_eq(bg_done.status, "done", "set_tab_tcd did not trigger TabEnter/acknowledge Done")
+
+  local n1 = terminal.start_session({ space = sp1, provider = "codex" })
+  local n2 = terminal.start_session({ space = sp1, provider = "copilot" })
+  n1.status = "needs_you"; n1.needs_you_since = 10
+  n2.status = "needs_you"; n2.needs_you_since = 20
+  local w1 = spaces.find_win_with_buf(sp1.tabpage, n1.bufnr)
+  vim.api.nvim_set_current_win(w1)
+  status.set_ui_focused(true)
+  local cycled = status.next_needs_you()
+  H.assert_eq(cycled.id, n2.id, "next_needs_you cycled to n2 when n1 is viewed")
 end)
 
 H.summary("test_status_triage")

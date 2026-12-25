@@ -158,7 +158,7 @@ function M.acknowledge_viewed()
   return nil
 end
 
-local function oldest_with_status(target_status, ts_field)
+local function list_with_status(target_status, ts_field)
   local candidates = {}
   for _, sess in ipairs(store.all_sessions()) do
     if sess.provider ~= "shell" and sess.status == target_status then
@@ -173,11 +173,24 @@ local function oldest_with_status(target_status, ts_field)
     end
     return a.id < b.id
   end)
-  return candidates[1]
+  return candidates
+end
+
+local function oldest_with_status(target_status, ts_field)
+  return list_with_status(target_status, ts_field)[1]
 end
 
 function M.next_needs_you()
-  return oldest_with_status("needs_you", "needs_you_since")
+  local candidates = list_with_status("needs_you", "needs_you_since")
+  if #candidates <= 1 then
+    return candidates[1]
+  end
+  for i, sess in ipairs(candidates) do
+    if M.is_session_actively_viewed(sess) then
+      return candidates[(i % #candidates) + 1]
+    end
+  end
+  return candidates[1]
 end
 
 function M.next_done()

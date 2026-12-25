@@ -23,10 +23,12 @@ function M.resume_cmd(native_id, opts)
   return cmd, nil
 end
 
-function M.apply_event(sess, ev)
+function M.apply_event(sess, ev, opts)
   local ev_name = tostring(ev.event or "")
   local ts = tonumber(ev.ts) or util.now()
   local changed = false
+  local dry_run = opts and opts.dry_run
+  local title_needs_you = (sess.status == "needs_you" and sess.needs_you_source == "title")
 
   if ev.native_id and ev.native_id ~= "" and sess.native_id ~= ev.native_id then
     sess.native_id = ev.native_id
@@ -39,16 +41,23 @@ function M.apply_event(sess, ev)
       changed = true
     end
   elseif ev_name == "PreInvocation" then
-    status.transition(sess, "working", { ts = ts })
-    changed = true
+    if title_needs_you then
+      sess.pre_title_status = "working"
+    else
+      status.transition(sess, "working", { ts = ts })
+      changed = true
+    end
   elseif ev_name == "PreToolUse" then
     if ev.tool_name == "ask_question" then
       sess.active_request_id = ev.request_id
       status.transition(sess, "needs_you", { ts = ts, reason = "ask_question", source = "hook" })
+      changed = true
+    elseif title_needs_you then
+      sess.pre_title_status = "working"
     else
       status.transition(sess, "working", { ts = ts })
+      changed = true
     end
-    changed = true
   elseif ev_name == "PostToolUse" then
     if sess.status == "needs_you" and sess.needs_you_source ~= "title" then
       sess.active_request_id = nil
@@ -62,19 +71,27 @@ function M.apply_event(sess, ev)
     if ev.termination_reason == "USER_CANCELED" then
       sess.active_request_id = nil
       status.transition(sess, "idle", { ts = ts })
+      changed = true
     elseif ev.fully_idle == false then
-      -- Background tasks still running; keep Working
-      status.transition(sess, "working", { ts = ts })
+      -- Background tasks still running; keep Working (or preserve title-based needs_you)
+      if title_needs_you then
+        sess.pre_title_status = "working"
+      else
+        status.transition(sess, "working", { ts = ts })
+        changed = true
+      end
     else
       sess.active_request_id = nil
       status.transition(sess, "done", { ts = ts })
+      changed = true
     end
-    changed = true
   end
 
   if changed then
     sess.updated_at = ts
-    store.notify()
+    if not dry_run then
+      store.notify()
+    end
   end
   return changed
 end
@@ -90,10 +107,11 @@ function M.parse_needs_you_title(title)
   return nil
 end
 
-function M.apply_title(sess, title)
+function M.apply_title(sess, title, opts)
   if not sess or sess.status == "stopped" then
     return false
   end
+  local dry_run = opts and opts.dry_run
   local count = M.parse_needs_you_title(title)
   if count then
     local reason = tostring(count) .. " needs you"
@@ -105,12 +123,16 @@ function M.apply_title(sess, title)
         source = "title",
       })
       sess.updated_at = util.now()
-      store.notify()
+      if not dry_run then
+        store.notify()
+      end
       return true
     elseif sess.needs_you_reason ~= reason then
       sess.needs_you_reason = reason
       sess.updated_at = util.now()
-      store.notify()
+      if not dry_run then
+        store.notify()
+      end
       return true
     end
     return false
@@ -120,7 +142,9 @@ function M.apply_title(sess, title)
     sess.pre_title_status = nil
     status.transition(sess, restore, { ts = util.now() })
     sess.updated_at = util.now()
-    store.notify()
+    if not dry_run then
+      store.notify()
+    end
     return true
   end
   return false

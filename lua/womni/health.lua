@@ -30,10 +30,10 @@ function M.check()
   health.start("womni")
 
   -- 1. Neovim version
-  if vim.fn.has("nvim-0.10") == 1 then
-    health.ok("Neovim >= 0.10")
+  if vim.fn.has("nvim-0.11") == 1 then
+    health.ok("Neovim >= 0.11")
   else
-    health.error("Neovim >= 0.10 is required")
+    health.error("Neovim >= 0.11 is required (jobstart term option)")
   end
 
   -- 2. tmux binary & version
@@ -41,10 +41,8 @@ function M.check()
   if tver then
     local major, minor = tmux.parse_version(tver)
     if major and minor then
-      if major < 3 or (major == 3 and minor < 2) then
-        health.error(string.format("tmux >= 3.2 required (found %s)", tver))
-      elseif major == 3 and minor == 2 then
-        health.warn(string.format("tmux %s found; upgrade to >= 3.3 for allow-passthrough OSC 0/2 support", tver))
+      if major < 3 or (major == 3 and minor < 3) then
+        health.error(string.format("tmux >= 3.3 required (found %s)", tver))
       else
         health.ok("tmux available: " .. tver)
       end

@@ -54,18 +54,25 @@ function M.main_windows(tabpage)
 end
 
 function M.set_tab_tcd(tabpage, dir)
-  if not dir or dir == "" then
+  if not dir or dir == "" or not util.dir_exists(dir) then
     return
   end
-  local prev_tab = vim.api.nvim_get_current_tabpage()
-  if tabpage and vim.api.nvim_tabpage_is_valid(tabpage) then
-    vim.api.nvim_set_current_tabpage(tabpage)
+  local target_tab = tabpage or vim.api.nvim_get_current_tabpage()
+  if not vim.api.nvim_tabpage_is_valid(target_tab) then
+    return
   end
-  if util.dir_exists(dir) then
-    pcall(vim.cmd, "tcd " .. vim.fn.fnameescape(dir))
+  local wins = vim.api.nvim_tabpage_list_wins(target_tab)
+  local win = nil
+  for _, w in ipairs(wins) do
+    if vim.api.nvim_win_is_valid(w) and not M.is_floating_win(w) then
+      win = w
+      break
+    end
   end
-  if prev_tab ~= tabpage and vim.api.nvim_tabpage_is_valid(prev_tab) then
-    vim.api.nvim_set_current_tabpage(prev_tab)
+  if win then
+    vim.api.nvim_win_call(win, function()
+      pcall(vim.cmd, "tcd " .. vim.fn.fnameescape(dir))
+    end)
   end
 end
 
@@ -316,12 +323,17 @@ local function apply_layout_node(node, target_win, last_focused, state_out)
   local split_dir = is_row and "right" or "below"
   local wins = { target_win }
   for i = 2, #children do
-    local placeholder_buf = make_empty_scratch()
+    local placeholder_buf = vim.api.nvim_create_buf(false, true)
+    vim.bo[placeholder_buf].bufhidden = "wipe"
+    vim.bo[placeholder_buf].swapfile = false
     local ok, new_win = pcall(vim.api.nvim_open_win, placeholder_buf, false, {
       split = split_dir,
       win = wins[i - 1],
     })
     if not ok or not new_win then
+      if vim.api.nvim_buf_is_valid(placeholder_buf) then
+        pcall(vim.api.nvim_buf_delete, placeholder_buf, { force = true })
+      end
       break
     end
     reset_main_win_opts(new_win)
@@ -480,16 +492,30 @@ end
 
 function M.create_space(name, dir)
   local clean_dir = util.normalize_dir(dir)
+  if not util.dir_exists(clean_dir) then
+    local msg = "directory does not exist: " .. clean_dir
+    vim.notify("womni: " .. msg, vim.log.levels.ERROR)
+    return nil, msg
+  end
+  local final_name = (name and name ~= "") and name or vim.fs.basename(clean_dir)
+  if store.get_space_by_name(final_name) then
+    local msg = "Space already exists: " .. final_name
+    vim.notify("womni: " .. msg, vim.log.levels.WARN)
+    return nil, msg
+  end
   local reuse = can_reuse_current_empty_tab()
   local space = store.add_space({
-    name = (name and name ~= "") and name or vim.fs.basename(clean_dir),
+    name = final_name,
     dir = clean_dir,
   })
   M.ensure_tabpage(space, { reuse_current = reuse })
   store.state.active_space_id = space.id
-  store.save()
+  local ok_save, save_err = store.save()
+  if not ok_save then
+    vim.notify("womni: failed to save Space '" .. final_name .. "': " .. tostring(save_err), vim.log.levels.ERROR)
+  end
   store.notify()
-  return space
+  return space, nil
 end
 
 function M.switch_space(space_id, opts)
@@ -723,6 +749,10 @@ function M.close_space_tabpage(sp, opts)
     if not ok then
       vim.notify("womni: failed to close Space tab: " .. tostring(err), vim.log.levels.WARN)
     end
+  elseif tab and vim.api.nvim_tabpage_is_valid(tab) then
+    pcall(function()
+      vim.t[tab].womni_space_id = nil
+    end)
   end
   sp.tabpage = nil
   sp.last_win = nil

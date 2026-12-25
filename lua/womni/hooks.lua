@@ -11,6 +11,7 @@ local CODEX_EVENTS = {
   "PreToolUse",
   "PermissionRequest",
   "PostToolUse",
+  "PostToolUseFailure",
   "Interrupt",
   "Stop",
   "SessionEnd",
@@ -29,12 +30,12 @@ local COPILOT_EVENTS = {
 }
 
 local AGY_EVENTS = {
-  { event = "SessionStart" },
-  { event = "PreInvocation" },
-  { event = "PreToolUse", matcher = "ask_question" },
-  { event = "PostToolUse" },
-  { event = "PostInvocation" },
-  { event = "Stop" },
+  { event = "SessionStart", grouped = false },
+  { event = "PreInvocation", grouped = false },
+  { event = "PreToolUse", grouped = true, matcher = "ask_question" },
+  { event = "PostToolUse", grouped = true, matcher = "ask_question" },
+  { event = "PostInvocation", grouped = false },
+  { event = "Stop", grouped = false },
 }
 
 local function reporter_cmd(provider, event_name)
@@ -53,10 +54,18 @@ local function is_womni_entry(entry)
   if type(entry.command) == "string" and entry.command:find(MARKER, 1, true) then
     return true
   end
+  if type(entry.bash) == "string" and entry.bash:find(MARKER, 1, true) then
+    return true
+  end
   if type(entry.hooks) == "table" then
     for _, h in ipairs(entry.hooks) do
-      if type(h) == "table" and type(h.command) == "string" and h.command:find(MARKER, 1, true) then
-        return true
+      if type(h) == "table" then
+        if type(h.command) == "string" and h.command:find(MARKER, 1, true) then
+          return true
+        end
+        if type(h.bash) == "string" and h.bash:find(MARKER, 1, true) then
+          return true
+        end
       end
     end
   end
@@ -106,22 +115,31 @@ end
 
 function M.setup_copilot(path)
   local target = path or config.get().hooks.copilot_path
-  local hooks_map = {}
-  for _, ev in ipairs(COPILOT_EVENTS) do
-    local cmd = reporter_cmd("copilot", ev)
-    hooks_map[ev] = {
-      {
-        type = "command",
-        bash = cmd,
-        command = cmd,
-      },
-    }
+  local existing = {}
+  if util.file_exists(target) then
+    local parsed, rerr = util.read_json(target)
+    if type(parsed) ~= "table" then
+      return false, "refusing to overwrite unreadable/malformed copilot hooks: " .. tostring(rerr or "expected JSON object")
+    end
+    existing = parsed
   end
-  local payload = {
-    version = 1,
-    hooks = hooks_map,
-  }
-  return util.atomic_write_json(vim.uv.fs_realpath(target) or target, payload)
+  if existing.version == nil then
+    existing.version = 1
+  end
+  if type(existing.hooks) ~= "table" then
+    existing.hooks = {}
+  end
+  for _, ev in ipairs(COPILOT_EVENTS) do
+    local entries = filter_non_womni(existing.hooks[ev])
+    local cmd = reporter_cmd("copilot", ev)
+    table.insert(entries, {
+      type = "command",
+      bash = cmd,
+      command = cmd,
+    })
+    existing.hooks[ev] = entries
+  end
+  return util.atomic_write_json(vim.uv.fs_realpath(target) or target, existing)
 end
 
 function M.setup_agy(path)
@@ -140,7 +158,7 @@ function M.setup_agy(path)
       type = "command",
       command = reporter_cmd("agy", spec.event),
     }
-    if spec.matcher then
+    if spec.grouped then
       bucket[spec.event] = {
         {
           matcher = spec.matcher,
@@ -148,11 +166,7 @@ function M.setup_agy(path)
         },
       }
     else
-      bucket[spec.event] = {
-        {
-          hooks = { entry },
-        },
-      }
+      bucket[spec.event] = { entry }
     end
   end
   existing.womni = bucket

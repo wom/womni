@@ -729,9 +729,39 @@ local function ensure_buf()
         return
       end
       if vim.api.nvim_win_get_buf(closed) == buf then
-        -- User manually closed the sidebar (:q / <C-w>c); keep global state in sync
+        local closed_tab = vim.api.nvim_win_get_tabpage(closed)
         is_open = false
         stop_timer()
+        vim.schedule(function()
+          if closing_guard or sync_guard or is_open then
+            return
+          end
+          if not vim.api.nvim_tabpage_is_valid(closed_tab) then
+            -- Whole tab closed via :tabclose; keep sidebar alive in remaining tabs
+            local any_other = false
+            for _, tab in ipairs(vim.api.nvim_list_tabpages()) do
+              if M.find_win_in_tab(tab) then
+                any_other = true
+                break
+              end
+            end
+            if any_other then
+              is_open = true
+              M.sync_tab(vim.api.nvim_get_current_tabpage())
+              ensure_timer()
+            end
+          else
+            -- User manually closed sidebar (:q / <C-w>c); close mirrored sidebars elsewhere too
+            closing_guard = true
+            for _, tab in ipairs(vim.api.nvim_list_tabpages()) do
+              local win = M.find_win_in_tab(tab)
+              if win and vim.api.nvim_win_is_valid(win) and #vim.api.nvim_tabpage_list_wins(tab) > 1 then
+                pcall(vim.api.nvim_win_close, win, true)
+              end
+            end
+            closing_guard = false
+          end
+        end)
       end
     end,
   })
