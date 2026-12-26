@@ -457,6 +457,10 @@ function M.remove_session_from_layout(space, session_id)
   end
 end
 
+local function is_dashboard_ft(ft)
+  return ft == "snacks_dashboard" or ft == "alpha" or ft == "dashboard" or ft == "ministarter"
+end
+
 local function can_reuse_current_empty_tab()
   local cur_tab = vim.api.nvim_get_current_tabpage()
   if store.get_space_by_tabpage(cur_tab) ~= nil then
@@ -470,7 +474,7 @@ local function can_reuse_current_empty_tab()
     return false
   end
   local buf = vim.api.nvim_win_get_buf(mains[1])
-  if splash.is_splash_buf(buf) then
+  if splash.is_splash_buf(buf) or is_dashboard_ft(vim.bo[buf].filetype) then
     return true
   end
   local name = vim.api.nvim_buf_get_name(buf)
@@ -600,7 +604,7 @@ local function is_replaceable_buf(buf)
     return false
   end
   local ft = vim.bo[buf].filetype
-  if ft == "womni_placeholder" or ft == "womni_splash" then
+  if ft == "womni_placeholder" or ft == "womni_splash" or is_dashboard_ft(ft) then
     return true
   end
   local name = vim.api.nvim_buf_get_name(buf)

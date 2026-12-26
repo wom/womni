@@ -247,4 +247,27 @@ function M.check_hooks()
   }
 end
 
+function M.outdated_installed()
+  local opts = config.get()
+  local status = M.check_hooks()
+  local missing = {}
+  for _, name in ipairs({ "codex", "copilot", "agy" }) do
+    local pcfg = opts.providers and opts.providers[name]
+    local bin = (pcfg and pcfg.cmd and pcfg.cmd[1]) or name
+    if util.is_executable(bin) and (not status[name] or not status[name].installed) then
+      table.insert(missing, name)
+    end
+  end
+  table.sort(missing)
+  return missing
+end
+
+function M.is_provider_installed(provider)
+  if provider ~= "codex" and provider ~= "copilot" and provider ~= "agy" then
+    return true
+  end
+  local status = M.check_hooks()
+  return status[provider] ~= nil and status[provider].installed == true
+end
+
 return M

@@ -1,4 +1,5 @@
 local config = require("womni.config")
+local hooks = require("womni.hooks")
 local providers = require("womni.providers")
 local store = require("womni.store")
 local util = require("womni.util")
@@ -119,6 +120,9 @@ local function setup_keymaps(buf)
   map("m", function()
     if callbacks.open_menu then callbacks.open_menu() end
   end, "Open womni menu")
+  map("H", function()
+    if callbacks.setup_hooks then callbacks.setup_hooks() end
+  end, "Setup/update womni hooks")
 end
 
 function M.create_buf()
@@ -270,6 +274,15 @@ local function build_blocks(sp, opts)
     local icons = config.get().icons
     table.insert(blocks, {
       text = string.format("%s %d unmatched — [r] Review", icons.warn or "⚠", #unmatched),
+      kind = "warn",
+    })
+  end
+
+  local outdated = hooks.outdated_installed()
+  if #outdated > 0 then
+    local icons = config.get().icons
+    table.insert(blocks, {
+      text = string.format("%s Hooks need setup (%s) — [H] Setup hooks", icons.warn or "⚠", table.concat(outdated, ", ")),
       kind = "warn",
     })
   end
@@ -447,6 +460,7 @@ function M.open_popup(opts)
   bind_action("r", function() if callbacks.open_review then callbacks.open_review() end end, "Review background sessions")
   bind_action("N", function() if callbacks.new_space then callbacks.new_space() end end, "New Space")
   bind_action("m", function() if callbacks.open_menu then callbacks.open_menu() end end, "Open womni menu")
+  bind_action("H", function() if callbacks.setup_hooks then callbacks.setup_hooks() end end, "Setup/update womni hooks")
 
   vim.api.nvim_create_autocmd("BufLeave", {
     buffer = buf,

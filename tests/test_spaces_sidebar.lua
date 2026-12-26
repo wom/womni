@@ -757,4 +757,46 @@ H.test("splash screen shows in empty Spaces, yields to sessions, returns on clos
   H.assert_false(splash.is_popup_open(), "Space dismissed welcome popup")
 end)
 
+H.test("hook-status check surfaces [H] Setup hooks on splash/popup only for installed outdated CLIs and clears after setup", function()
+  local env9 = H.new_temp_env()
+  H.setup_fresh_womni(env9)
+  local hooks = require("womni.hooks")
+  local splash = require("womni.splash")
+  local util = require("womni.util")
+
+  local orig_exec = util.is_executable
+  util.is_executable = function(bin)
+    return bin == "copilot"
+  end
+
+  local ok_test, err_test = pcall(function()
+    H.assert_false(hooks.is_provider_installed("copilot"), "copilot hooks initially missing")
+    H.assert_eq(table.concat(hooks.outdated_installed(), ","), "copilot", "only installed outdated CLI reported")
+
+    -- Inline splash shows warning banner
+    local sp = spaces.create_space("hook-sp", env9.space_a)
+    local mains = spaces.main_windows(sp.tabpage)
+    local sbuf = vim.api.nvim_win_get_buf(mains[1])
+    local inline_txt = table.concat(vim.api.nvim_buf_get_lines(sbuf, 0, -1, false), "\n")
+    H.assert_contains(inline_txt, "Hooks need setup (copilot)", "inline splash warns about copilot")
+    H.assert_contains(inline_txt, "[H] Setup hooks", "inline splash shows [H] shortcut")
+
+    -- Welcome popup shows warning banner and [H] installs hooks and clears warning
+    actions.open_splash()
+    local ptxt = table.concat(vim.api.nvim_buf_get_lines(vim.api.nvim_get_current_buf(), 0, -1, false), "\n")
+    H.assert_contains(ptxt, "Hooks need setup (copilot)", "popup warns about copilot")
+    vim.api.nvim_feedkeys("H", "x", false)
+    H.assert_true(hooks.is_provider_installed("copilot"), "[H] installed copilot hooks")
+    H.assert_eq(#hooks.outdated_installed(), 0, "no outdated installed CLIs remain")
+
+    local after_txt = table.concat(vim.api.nvim_buf_get_lines(sbuf, 0, -1, false), "\n")
+    H.assert_not_contains(after_txt, "Hooks need setup", "warning cleared after setup")
+  end)
+
+  util.is_executable = orig_exec
+  if not ok_test then
+    error(err_test, 0)
+  end
+end)
+
 H.summary("test_spaces_sidebar")

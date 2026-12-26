@@ -11,6 +11,12 @@ local util = require("womni.util")
 
 local M = {}
 
+local warned_hook_providers = {}
+
+function M.reset_hook_warnings()
+  warned_hook_providers = {}
+end
+
 local function jump_to_agent(target, opts)
   opts = opts or {}
   if not target then
@@ -170,6 +176,16 @@ function M.start_provider(provider, cwd, opts)
   if not sess and err then
     vim.notify("womni: " .. tostring(err), vim.log.levels.ERROR)
     return nil, err
+  end
+  if (provider == "codex" or provider == "copilot" or provider == "agy")
+    and not warned_hook_providers[provider]
+    and not hooks.is_provider_installed(provider)
+  then
+    warned_hook_providers[provider] = true
+    vim.notify(
+      string.format("womni: %s hooks missing or outdated — run :WomniSetupHooks", provider),
+      vim.log.levels.WARN
+    )
   end
   ensure_audit_and_poll()
   return sess, err
@@ -685,6 +701,7 @@ end
 
 function M.setup_hooks(opts)
   local res = hooks.setup_all(opts)
+  warned_hook_providers = {}
   local msgs = {}
   for name, r in pairs(res) do
     if r.ok then
@@ -694,6 +711,7 @@ function M.setup_hooks(opts)
     end
   end
   table.sort(msgs)
+  splash.render_all()
   vim.notify("womni hooks: " .. table.concat(msgs, ", "), vim.log.levels.INFO)
   return res
 end

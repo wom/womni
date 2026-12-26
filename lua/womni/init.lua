@@ -50,6 +50,7 @@ local function wire_callbacks()
     open_review = function(opts) actions.open_review(opts) end,
     new_space = function() actions.new_space() end,
     open_menu = function() menu.open() end,
+    setup_hooks = function() actions.setup_hooks() end,
   })
   journal.set_handler(function(sess, ev)
     providers.apply_event(sess, ev)
