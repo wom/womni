@@ -187,6 +187,79 @@ function M.open_session(session_id, opts)
   return ok
 end
 
+function M.resume_copilot_session(space_id, opts)
+  opts = opts or {}
+  local copilot = require("womni.providers.copilot")
+  local sp = (space_id and store.get_space(space_id)) or store.get_active_space()
+  local cwd = (sp and sp.dir) or vim.fn.getcwd()
+  copilot.list_saved_sessions({ cwd = cwd, all = opts.all }, function(sessions, err)
+    if not sessions then
+      vim.notify("womni: " .. tostring(err or "failed to list Copilot sessions"), vim.log.levels.WARN)
+      return
+    end
+    local items = {}
+    for _, s in ipairs(sessions) do
+      if type(s) == "table" and type(s.resumeId) == "string" and s.resumeId ~= "" then
+        table.insert(items, s)
+      end
+    end
+    if #items == 0 then
+      vim.notify("womni: no saved Copilot sessions found for this Space", vim.log.levels.INFO)
+      return
+    end
+    vim.ui.select(items, {
+      prompt = "Resume Copilot session:",
+      format_item = function(item)
+        local title = (type(item.name) == "string" and item.name ~= "") and item.name or item.resumeId:sub(1, 8)
+        local parts = { title }
+        if type(item.branch) == "string" and item.branch ~= "" then
+          table.insert(parts, item.branch)
+        end
+        local ts = util.parse_iso_ts(item.modifiedAt)
+        if ts then
+          table.insert(parts, util.format_age(ts))
+        end
+        return table.concat(parts, "  ·  ")
+      end,
+    }, function(picked)
+      if not picked or not picked.resumeId then
+        return
+      end
+      for _, existing in ipairs(store.all_sessions()) do
+        if existing.native_id == picked.resumeId then
+          M.open_session(existing.id, opts)
+          return
+        end
+      end
+      local target_sp = sp or store.get_active_space()
+      if not target_sp then
+        target_sp = spaces.create_space(vim.fs.basename(picked.cwd or cwd), picked.cwd or cwd)
+      end
+      if not target_sp then
+        return
+      end
+      local label = (type(picked.name) == "string" and picked.name ~= "") and picked.name or nil
+      local sess, serr = terminal.start_session({
+        space = target_sp,
+        provider = "copilot",
+        cwd = (type(picked.cwd) == "string" and picked.cwd ~= "") and picked.cwd or target_sp.dir,
+        native_id = picked.resumeId,
+        resume = true,
+        label = label,
+        force_split = opts.force_split,
+        split_cmd = opts.split_cmd,
+        target_win = opts.target_win,
+        enter_insert = opts.enter_insert,
+      })
+      if not sess and serr then
+        vim.notify("womni: " .. tostring(serr), vim.log.levels.ERROR)
+        return
+      end
+      ensure_audit_and_poll()
+    end)
+  end)
+end
+
 function M.toggle_zoom(win)
   local sp = nil
   if win and vim.api.nvim_win_is_valid(win) then

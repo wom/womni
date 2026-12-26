@@ -126,6 +126,10 @@ local function register_commands()
     actions.open_splash()
   end, { desc = "Show the womni splash screen in the active pane" })
 
+  vim.api.nvim_create_user_command("WomniCopilotResume", function()
+    actions.resume_copilot_session()
+  end, { desc = "Browse and resume a saved GitHub Copilot CLI session" })
+
   vim.api.nvim_create_user_command("WomniSetupHooks", function()
     actions.setup_hooks()
   end, { desc = "Idempotently install womni hook entries for Codex, Copilot, and agy" })

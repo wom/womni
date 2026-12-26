@@ -31,6 +31,50 @@ function M.new_id(prefix)
   return base
 end
 
+function M.new_uuid()
+  local bytes = vim.uv.random(16)
+  local b = {}
+  if type(bytes) == "string" and #bytes == 16 then
+    for i = 1, 16 do
+      b[i] = bytes:byte(i)
+    end
+  else
+    for i = 1, 16 do
+      b[i] = math.random(0, 255)
+    end
+  end
+  -- RFC 4122 version 4 and variant 1
+  b[7] = bit.bor(bit.band(b[7], 0x0f), 0x40)
+  b[9] = bit.bor(bit.band(b[9], 0x3f), 0x80)
+  return string.format(
+    "%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x",
+    b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8],
+    b[9], b[10], b[11], b[12], b[13], b[14], b[15], b[16]
+  )
+end
+
+-- Exact civil-date UTC epoch conversion (Howard Hinnant's days_from_civil), TZ/DST-independent
+function M.parse_iso_ts(str)
+  if type(str) ~= "string" then
+    return nil
+  end
+  local y, m, d, H, Min, S = str:match("^(%d%d%d%d)%-(%d%d)%-(%d%d)[T ](%d%d):(%d%d):(%d%d)")
+  if not y then
+    return nil
+  end
+  y, m, d, H, Min, S = tonumber(y), tonumber(m), tonumber(d), tonumber(H), tonumber(Min), tonumber(S)
+  if m <= 2 then
+    y = y - 1
+  end
+  local era = math.floor(y / 400)
+  local yoe = y - era * 400
+  local mp = (m > 2) and (m - 3) or (m + 9)
+  local doy = math.floor((153 * mp + 2) / 5) + d - 1
+  local doe = yoe * 365 + math.floor(yoe / 4) - math.floor(yoe / 100) + doy
+  local days = era * 146097 + doe - 719468
+  return days * 86400 + H * 3600 + Min * 60 + S
+end
+
 function M.format_age(ts, now_ts)
   if type(ts) ~= "number" or ts <= 0 then
     return "?"

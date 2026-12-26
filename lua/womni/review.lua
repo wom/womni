@@ -356,7 +356,7 @@ local function reconcile(live, err, known_runs)
         saved.attached_elsewhere = true
       end
       if tsess.pane_title and tsess.pane_title ~= "" and not util.is_hostname_title(tsess.pane_title) then
-        saved.term_title = tsess.pane_title
+        saved.term_title = providers.normalize_title(saved, tsess.pane_title)
         providers.apply_title(saved, tsess.pane_title)
       end
       if saved.run_id then

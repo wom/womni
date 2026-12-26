@@ -101,10 +101,12 @@ function M.open(pre_menu_override)
   local cur_name = active_sp and (active_sp.name .. " · " .. util.short_dir(active_sp.dir)) or "none"
   table.insert(lines, string.format("Current Space (%s)", cur_name))
   table.insert(lines, "  [c] Start Codex   [p] Start Copilot   [a] Start agy")
-  table.insert(lines, "  [t] Start Shell   [x] Stop session    [f] Forget stopped")
-  table.insert(lines, "  [R] Rename space  [D] Change dir    [X] Delete space")
+  table.insert(lines, "  [t] Start Shell   [C] Resume Copilot  [x] Stop session")
+  table.insert(lines, "  [f] Forget        [R] Rename space    [D] Change dir")
+  table.insert(lines, "  [X] Delete space")
   bindings["c"] = function() actions.start_provider("codex") end
   bindings["p"] = function() actions.start_provider("copilot") end
+  bindings["C"] = function() actions.resume_copilot_session() end
   bindings["a"] = function() actions.start_provider("agy") end
   bindings["t"] = function() actions.start_provider("shell") end
   bindings["x"] = function() actions.stop_current() end
@@ -435,6 +437,7 @@ function M.open_new_session(space_id, opts)
   local entries = {
     { key = "c", label = "Start Codex", fn = function() start_in_space("codex") end },
     { key = "p", label = "Start Copilot", fn = function() start_in_space("copilot") end },
+    { key = "C", label = "Resume Copilot...", fn = function() actions.resume_copilot_session(sp and sp.id or nil) end },
     { key = "a", label = "Start agy", fn = function() start_in_space("agy") end },
     { key = "t", label = "Start Shell", fn = function() start_in_space("shell") end },
   }
@@ -603,6 +606,13 @@ function M.open_split_picker(space_id, opts)
 
   table.insert(entries, { key = "c", label = "New Codex", fn = function() start_split("codex") end })
   table.insert(entries, { key = "p", label = "New Copilot", fn = function() start_split("copilot") end })
+  table.insert(entries, { key = "C", label = "Resume Copilot...", fn = function()
+    actions.resume_copilot_session(sp and sp.id or nil, {
+      force_split = true,
+      split_cmd = split_cmd,
+      target_win = target_win,
+    })
+  end })
   table.insert(entries, { key = "a", label = "New agy", fn = function() start_split("agy") end })
   table.insert(entries, { key = "t", label = "New Shell", fn = function() start_split("shell") end })
 

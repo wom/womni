@@ -129,25 +129,48 @@ local function parse_osc_title(seq)
   return nil
 end
 
+local function parse_osc_progress(seq)
+  if type(seq) ~= "string" then
+    return nil, nil
+  end
+  -- Match OSC 9;4;<state>[;<progress>] (BEL or ST)
+  local body = seq:match("^\27%]9;4;(.-)\7$")
+    or seq:match("^\27%]9;4;(.-)\27\\$")
+    or seq:match("^\27%]9;4;(.*)$")
+  if not body then
+    return nil, nil
+  end
+  local st, prog = body:match("^(%d+);?(%d*)$")
+  if not st then
+    return nil, nil
+  end
+  return tonumber(st), (prog ~= "" and tonumber(prog) or nil)
+end
+
 function M.handle_term_request(bufnr, seq)
   local sess = store.get_session_by_bufnr(bufnr)
   if not sess then
     return false
   end
   local title = parse_osc_title(seq)
-  if title == nil then
-    return false
+  if title ~= nil then
+    if title == "" or util.is_hostname_title(title) then
+      sess.term_title = nil
+      providers.apply_title(sess, "")
+    else
+      local clean = providers.normalize_title(sess, title)
+      sess.term_title = clean
+      providers.apply_title(sess, title)
+    end
+    sess.updated_at = util.now()
+    store.notify()
+    return true
   end
-  if title == "" or util.is_hostname_title(title) then
-    sess.term_title = nil
-    providers.apply_title(sess, "")
-  else
-    sess.term_title = title
-    providers.apply_title(sess, title)
+  local pstate, pprog = parse_osc_progress(seq)
+  if pstate ~= nil then
+    return providers.apply_progress(sess, pstate, pprog)
   end
-  sess.updated_at = util.now()
-  store.notify()
-  return true
+  return false
 end
 
 function M.sync_buf_title(bufnr)
@@ -160,11 +183,14 @@ function M.sync_buf_title(bufnr)
   end
   local t = vim.b[bufnr].term_title
   if type(t) == "string" then
-    local norm = (t ~= "" and not util.is_hostname_title(t)) and t or nil
+    local norm = nil
+    if t ~= "" and not util.is_hostname_title(t) then
+      norm = providers.normalize_title(sess, t)
+    end
     if norm ~= sess.term_title then
       sess.term_title = norm
       sess.updated_at = util.now()
-      providers.apply_title(sess, norm or "")
+      providers.apply_title(sess, (t ~= "" and not util.is_hostname_title(t)) and t or "")
       store.notify()
       return true
     end
@@ -403,13 +429,21 @@ function M.start_session(opts)
   local session_id = opts.session_id or util.new_id("s")
   local run_id = util.new_id("r")
   local tmux_name = tmux.session_name(session_id)
-  local launch_cmd = opts.cmd or providers.launch_cmd(provider)
+  local native_id = opts.native_id
+  if provider == "copilot" and (not native_id or native_id == "") and not opts.cmd then
+    native_id = util.new_uuid()
+  end
+  local launch_cmd = opts.cmd or providers.launch_cmd(provider, {
+    native_id = native_id,
+    resume = opts.resume,
+  })
 
   local sess = store.add_session({
     id = session_id,
     run_id = run_id,
     space_id = sp.id,
     provider = provider,
+    native_id = native_id,
     custom_cmd = opts.cmd,
     label = opts.label,
     cwd = cwd,
@@ -436,6 +470,7 @@ function M.start_session(opts)
   end
 
   journal.replay_run(sess.run_id)
+  providers.on_session_live(sess, { seek_eof = (opts.resume == true), retry_until_created = true })
 
   local _, attach_err = attach_into_buffer(sess, {
     force_split = opts.force_split,

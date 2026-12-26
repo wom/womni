@@ -1,17 +1,24 @@
 local M = {}
 
+local function copilot_home_dir()
+  local env_home = vim.env.COPILOT_HOME
+  if type(env_home) == "string" and env_home ~= "" then
+    return env_home
+  end
+  return vim.fs.joinpath(vim.env.HOME or "", ".copilot")
+end
+
 local function default_hooks()
   local home = vim.env.HOME or ""
   return {
     codex_path = vim.fs.joinpath(home, ".codex", "hooks.json"),
-    copilot_path = vim.fs.joinpath(home, ".copilot", "hooks", "womni.json"),
+    copilot_path = vim.fs.joinpath(copilot_home_dir(), "hooks", "womni.json"),
     agy_path = vim.fs.joinpath(home, ".gemini", "config", "hooks.json"),
   }
 end
 
 function M.defaults()
   local state_dir = vim.fs.joinpath(vim.fn.stdpath("state"), "womni")
-  local home = vim.env.HOME or ""
   return {
     default_view = "agents",
     open_mode = "reuse",
@@ -25,7 +32,7 @@ function M.defaults()
     auto_open_on_empty = false,
     state_dir = state_dir,
     journal_dir = nil,
-    copilot_state_dir = vim.fs.joinpath(home, ".copilot", "session-state"),
+    copilot_state_dir = vim.fs.joinpath(copilot_home_dir(), "session-state"),
     reporter_path = nil,
     hooks = default_hooks(),
     providers = {

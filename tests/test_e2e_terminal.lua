@@ -368,6 +368,143 @@ H.test("StdinReadPre disables should_auto_audit and audit_async reconciles", fun
   H.assert_true(async_res ~= nil and async_res.stale == false, "audit_async reconciled cleanly")
 end)
 
+H.test("Copilot first-class: --session-id UUID, real events.jsonl schema, OSC 9;4, title cleanup, ErrorOccurred, and resume picker", function()
+  local env_c = H.new_temp_env()
+  local ctx_c = H.setup_fresh_womni(env_c)
+  local actions = require("womni.actions")
+  local status = require("womni.status")
+  local sp = spaces.create_space("cop-fc", env_c.space_a)
+
+  -- UUIDv4 and exact UTC ISO-8601 parsing
+  local uuid = util.new_uuid()
+  H.assert_true(uuid:match("^%x%x%x%x%x%x%x%x%-%x%x%x%x%-4%x%x%x%-[89ab]%x%x%x%-%x%x%x%x%x%x%x%x%x%x%x%x$") ~= nil, "RFC 4122 UUIDv4")
+  H.assert_eq(util.parse_iso_ts("1970-01-01T00:00:00Z"), 0, "epoch parses to 0")
+  H.assert_eq(util.parse_iso_ts("2026-05-10T03:07:23.408Z"), 1778382443, "exact UTC timestamp")
+
+  -- ErrorOccurred hook installed by setup_copilot
+  H.assert_true(hooks.setup_copilot(env_c.copilot_hooks))
+  local hdata = util.read_json(env_c.copilot_hooks)
+  H.assert_true(hdata.hooks.ErrorOccurred ~= nil, "ErrorOccurred hook registered")
+
+  -- Deterministic --session-id=<uuid> launch
+  local sess = terminal.start_session({ space = sp, provider = "copilot" })
+  H.assert_true(sess.native_id ~= nil and sess.native_id:match("%-4%x%x%x%-") ~= nil, "native_id pre-allocated as UUIDv4")
+  local launched_cmd = table.concat(ctx_c.mock_server.sessions[sess.tmux_session].cmd, " ")
+  H.assert_eq(launched_cmd, "copilot --session-id=" .. sess.native_id, "launched with deterministic --session-id")
+
+  -- Clean redundant " - GitHub Copilot" suffix from titles
+  terminal.handle_term_request(sess.bufnr, "\27]2;Fix parser - GitHub Copilot\7")
+  H.assert_eq(sess.term_title, "Fix parser", "stripped redundant GitHub Copilot suffix")
+
+  -- OSC 9;4;3 moves idle/unknown -> working without clobbering needs_you
+  sess.status = "idle"
+  terminal.handle_term_request(sess.bufnr, "\27]9;4;3;0\7")
+  H.assert_eq(sess.status, "working", "OSC 9;4;3 transitions idle -> working")
+  status.transition(sess, "needs_you", { ts = 100, reason = "approve" })
+  terminal.handle_term_request(sess.bufnr, "\27]9;4;3;0\7")
+  H.assert_eq(sess.status, "needs_you", "OSC 9;4;3 does not clobber needs_you")
+
+  -- Real Copilot events.jsonl schema (session.start, user.message, subagent user.message, nested permissionRequest, abort)
+  local dir = vim.fs.joinpath(env_c.copilot_dir, sess.native_id)
+  vim.fn.mkdir(dir, "p")
+  local ev_path = vim.fs.joinpath(dir, "events.jsonl")
+  sess.status = "unknown"
+  util.atomic_write_file(ev_path, table.concat({
+    vim.json.encode({ type = "session.start", timestamp = "2026-05-10T03:07:20.000Z", data = { sessionId = sess.native_id } }),
+  }, "\n") .. "\n")
+  copilot.poll_events(sess)
+  H.assert_eq(sess.status, "idle", "session.start -> idle")
+
+  local cur = util.read_file(ev_path)
+  util.atomic_write_file(ev_path, cur .. vim.json.encode({
+    type = "user.message",
+    timestamp = "2026-05-10T03:07:21.000Z",
+    data = { content = "run lint" },
+  }) .. "\n")
+  copilot.poll_events(sess)
+  H.assert_eq(sess.status, "working", "top-level user.message -> working")
+
+  -- Nested permissionRequest with ISO-8601 timestamp
+  cur = util.read_file(ev_path)
+  util.atomic_write_file(ev_path, cur .. vim.json.encode({
+    type = "permission.requested",
+    timestamp = "2026-05-10T03:07:23.408Z",
+    data = {
+      requestId = "req-real-1",
+      permissionRequest = { kind = "shell", intention = "Run lint checks" },
+    },
+  }) .. "\n")
+  copilot.poll_events(sess)
+  H.assert_eq(sess.status, "needs_you", "nested permissionRequest -> needs_you")
+  H.assert_eq(sess.needs_you_reason, "approve shell: Run lint checks", "rich permission reason extracted")
+  H.assert_eq(sess.needs_you_since, 1778382443, "ISO-8601 timestamp preserved")
+
+  -- Subagent user.message with parentAgentTaskId must NOT clear needs_you
+  cur = util.read_file(ev_path)
+  util.atomic_write_file(ev_path, cur .. vim.json.encode({
+    type = "user.message",
+    timestamp = "2026-05-10T03:07:24.000Z",
+    data = { parentAgentTaskId = "parent-task-1", content = "subagent" },
+  }) .. "\n")
+  copilot.poll_events(sess)
+  H.assert_eq(sess.status, "needs_you", "subagent user.message ignored")
+
+  -- abort clears to idle
+  cur = util.read_file(ev_path)
+  util.atomic_write_file(ev_path, cur .. vim.json.encode({
+    type = "abort",
+    timestamp = "2026-05-10T03:07:25.000Z",
+    data = { reason = "user initiated" },
+  }) .. "\n")
+  copilot.poll_events(sess)
+  H.assert_eq(sess.status, "idle", "abort -> idle")
+
+  -- ErrorOccurred hook clears working -> idle
+  sess.status = "working"
+  require("womni.providers").apply_event(sess, { event = "ErrorOccurred", run_id = sess.run_id, ts = 1778382450 })
+  H.assert_eq(sess.status, "idle", "ErrorOccurred hook -> idle")
+
+  -- :WomniCopilotResume picker launches --resume=<id> and reuses existing row on second pick
+  local saved_id = "11111111-2222-4333-8444-555555555555"
+  copilot.set_list_runner(function()
+    return {
+      code = 0,
+      stdout = vim.json.encode({
+        sessions = {
+          {
+            resumeId = saved_id,
+            name = "Fix auth bug",
+            branch = "main",
+            cwd = env_c.space_a,
+            modifiedAt = "2026-05-10T03:00:00Z",
+          },
+        },
+      }),
+      stderr = "",
+    }
+  end)
+  local orig_select = vim.ui.select
+  vim.ui.select = function(items, _opts, cb) cb(items[1]) end
+  actions.resume_copilot_session(sp.id)
+  local count_after_first = #store.sessions_in_space(sp.id)
+  local picked_sess = nil
+  for _, s in ipairs(store.sessions_in_space(sp.id)) do
+    if s.native_id == saved_id then picked_sess = s end
+  end
+  H.assert_true(picked_sess ~= nil, "picked Copilot session created")
+  H.assert_eq(picked_sess.label, "Fix auth bug", "session label populated")
+  H.assert_eq(
+    table.concat(ctx_c.mock_server.sessions[picked_sess.tmux_session].cmd, " "),
+    "copilot --resume=" .. saved_id,
+    "launched with exact --resume=<id>"
+  )
+  -- Picking again focuses existing row instead of duplicating
+  actions.resume_copilot_session(sp.id)
+  H.assert_eq(#store.sessions_in_space(sp.id), count_after_first, "re-picking reuses existing womni row")
+  vim.ui.select = orig_select
+  copilot.set_list_runner(nil)
+end)
+
 if vim.fn.executable("tmux") == 1 then
   H.test("real tmux lifecycle: create, list, claim_guarded, capture, kill_guarded", function()
     local sock = "womni-test-" .. tostring(vim.fn.getpid())

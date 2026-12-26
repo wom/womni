@@ -122,6 +122,28 @@ function M.apply_title(sess, title, opts)
   return adapter.apply_title(sess, title, opts)
 end
 
+function M.normalize_title(sess, title)
+  if not sess or type(title) ~= "string" then
+    return title
+  end
+  local adapter = M.get(M.effective_provider(sess))
+  if type(adapter.clean_title) == "function" then
+    return adapter.clean_title(title)
+  end
+  return title
+end
+
+function M.apply_progress(sess, state, progress)
+  if not sess then
+    return false
+  end
+  local adapter = M.get(M.effective_provider(sess))
+  if type(adapter.apply_progress) == "function" then
+    return adapter.apply_progress(sess, state, progress)
+  end
+  return false
+end
+
 function M.on_session_live(sess, opts)
   if not sess then
     return false

@@ -9,10 +9,37 @@ M.name = "copilot"
 M.is_agent = true
 
 local watches = {} -- session_id -> { handle, path, native_id, offset }
+local retry_timers = {} -- session_id -> timer handle
+local list_runner_fn = nil
+
+function M.set_list_runner(fn)
+  list_runner_fn = fn
+end
+
+local function has_session_flag(cmd)
+  for _, arg in ipairs(cmd) do
+    if type(arg) == "string" then
+      if arg == "--session-id" or arg == "--resume" or arg == "--continue"
+        or vim.startswith(arg, "--session-id=")
+        or vim.startswith(arg, "--resume=")
+      then
+        return true
+      end
+    end
+  end
+  return false
+end
 
 function M.launch_cmd(opts)
+  if opts and opts.resume and opts.native_id and opts.native_id ~= "" then
+    return M.resume_cmd(opts.native_id, opts)
+  end
   local base = (opts and opts.cmd) or { "copilot" }
-  return vim.deepcopy(base)
+  local cmd = vim.deepcopy(base)
+  if opts and opts.native_id and opts.native_id ~= "" and not has_session_flag(cmd) then
+    table.insert(cmd, "--session-id=" .. tostring(opts.native_id))
+  end
+  return cmd
 end
 
 function M.resume_cmd(native_id, opts)
@@ -29,14 +56,50 @@ function M.events_path(native_id)
   return vim.fs.joinpath(config.get().copilot_state_dir, tostring(native_id), "events.jsonl")
 end
 
+function M.clean_title(title)
+  if type(title) ~= "string" then
+    return nil
+  end
+  local trimmed = vim.trim(title)
+  trimmed = vim.trim(trimmed:gsub("%s+%-%s+GitHub Copilot$", ""))
+  if trimmed == "" or trimmed == "GitHub Copilot" then
+    return nil
+  end
+  return trimmed
+end
+
+local function extract_permission_reason(data)
+  if type(data) ~= "table" then
+    return "permission required"
+  end
+  local pr = (type(data.permissionRequest) == "table" and data.permissionRequest)
+    or (type(data.promptRequest) == "table" and data.promptRequest)
+    or nil
+  local kind = pr and type(pr.kind) == "string" and pr.kind ~= "" and pr.kind or nil
+  local intention = pr and type(pr.intention) == "string" and pr.intention ~= "" and pr.intention or nil
+  local tool_name = type(data.toolName) == "string" and data.toolName ~= "" and data.toolName or nil
+  if kind and intention then
+    return "approve " .. kind .. ": " .. intention
+  elseif intention then
+    return "approve: " .. intention
+  elseif kind then
+    return "approve " .. kind
+  elseif tool_name then
+    return "approve " .. tool_name
+  end
+  return "permission required"
+end
+
 local function apply_state_event(sess, ev)
   local ev_type = tostring(ev.type or ev.event or "")
-  local ts = tonumber(ev.ts) or util.now()
+  local ts = util.parse_iso_ts(ev.timestamp) or tonumber(ev.ts) or util.now()
+  local data = type(ev.data) == "table" and ev.data or {}
+  local has_pending = type(sess.pending_requests) == "table" and next(sess.pending_requests) ~= nil
   local changed = false
 
   if ev_type == "permission.requested" then
-    local reason = (ev.data and ev.data.toolName and ("approve " .. ev.data.toolName)) or "permission required"
-    local req_id = (ev.data and ev.data.requestId) or ev.request_id or "_default"
+    local reason = extract_permission_reason(data)
+    local req_id = data.requestId or ev.request_id or "_default"
     sess.pending_requests = sess.pending_requests or {}
     sess.pending_requests[req_id] = ts
     local oldest_ts = ts
@@ -45,12 +108,12 @@ local function apply_state_event(sess, ev)
         oldest_ts = p_ts
       end
     end
-    sess.active_request_id = (ev.data and ev.data.requestId) or ev.request_id
+    sess.active_request_id = data.requestId or ev.request_id
     status.transition(sess, "needs_you", { ts = oldest_ts, reason = reason, source = "copilot_events" })
     sess.needs_you_since = oldest_ts
     changed = true
   elseif ev_type == "permission.completed" then
-    local req_id = (ev.data and ev.data.requestId) or ev.request_id
+    local req_id = data.requestId or ev.request_id
     if sess.pending_requests then
       if req_id then
         sess.pending_requests[req_id] = nil
@@ -82,10 +145,28 @@ local function apply_state_event(sess, ev)
         changed = true
       end
     end
+  elseif ev_type == "session.start" then
+    if sess.status == "unknown" or sess.status == "stopped" then
+      status.transition(sess, "idle", { ts = ts })
+      changed = true
+    end
+  elseif ev_type == "user.message" then
+    if not data.parentAgentTaskId then
+      sess.pending_requests = nil
+      sess.active_request_id = nil
+      status.transition(sess, "working", { ts = ts })
+      changed = true
+    end
   elseif ev_type == "assistant.turn_start" then
+    if not has_pending then
+      sess.active_request_id = nil
+      status.transition(sess, "working", { ts = ts })
+      changed = true
+    end
+  elseif ev_type == "abort" then
     sess.pending_requests = nil
     sess.active_request_id = nil
-    status.transition(sess, "working", { ts = ts })
+    status.transition(sess, "idle", { ts = ts })
     changed = true
   elseif ev_type == "session.task_complete" then
     sess.pending_requests = nil
@@ -167,7 +248,19 @@ function M.poll_events(sess)
   return applied
 end
 
+local function cancel_retry_timer(session_id)
+  local t = retry_timers[session_id]
+  if t then
+    retry_timers[session_id] = nil
+    pcall(function()
+      t:stop()
+      t:close()
+    end)
+  end
+end
+
 function M.stop_watch(session_id)
+  cancel_retry_timer(session_id)
   local w = watches[session_id]
   if not w then
     return
@@ -182,9 +275,44 @@ function M.stop_watch(session_id)
 end
 
 function M.stop_all_watches()
+  local ids = {}
   for sid in pairs(watches) do
+    ids[sid] = true
+  end
+  for sid in pairs(retry_timers) do
+    ids[sid] = true
+  end
+  for sid in pairs(ids) do
     M.stop_watch(sid)
   end
+end
+
+local function schedule_watch_retry(sess, opts)
+  cancel_retry_timer(sess.id)
+  local target_native_id = sess.native_id
+  local target_dir = vim.fs.dirname(M.events_path(target_native_id))
+  local attempts = 0
+  local handle = vim.uv.new_timer()
+  if not handle then
+    return
+  end
+  retry_timers[sess.id] = handle
+  handle:start(300, 300, vim.schedule_wrap(function()
+    attempts = attempts + 1
+    local current = store.get_session(sess.id)
+    if not current or current.status == "stopped" or current.native_id ~= target_native_id then
+      cancel_retry_timer(sess.id)
+      return
+    end
+    if util.dir_exists(target_dir) then
+      cancel_retry_timer(sess.id)
+      M.watch_session(current, opts)
+      return
+    end
+    if attempts >= 10 then
+      cancel_retry_timer(sess.id)
+    end
+  end))
 end
 
 function M.watch_session(sess, opts)
@@ -201,6 +329,9 @@ function M.watch_session(sess, opts)
 
   local dir = vim.fs.dirname(path)
   if not util.dir_exists(dir) then
+    if opts.retry_until_created then
+      schedule_watch_retry(sess, opts)
+    end
     return false
   end
 
@@ -304,6 +435,11 @@ function M.apply_event(sess, ev, opts)
       status.transition(sess, "needs_you", { ts = ts, reason = reason, source = "hook" })
       changed = true
     end
+  elseif lower == "erroroccurred" then
+    sess.pending_requests = nil
+    sess.active_request_id = nil
+    status.transition(sess, "idle", { ts = ts })
+    changed = true
   elseif lower == "stop" or lower == "agentstop" then
     sess.pending_requests = nil
     sess.active_request_id = nil
@@ -325,8 +461,71 @@ function M.apply_event(sess, ev, opts)
   return changed
 end
 
+function M.apply_progress(sess, state, _progress)
+  if not sess or sess.status == "stopped" then
+    return false
+  end
+  local st = tonumber(state)
+  if st == 3 or st == 1 then
+    if sess.status == "unknown" or sess.status == "idle" then
+      status.transition(sess, "working", { ts = util.now() })
+      sess.updated_at = util.now()
+      store.notify()
+      return true
+    end
+  elseif st == 2 then
+    if sess.status == "working" then
+      status.transition(sess, "idle", { ts = util.now() })
+      sess.updated_at = util.now()
+      store.notify()
+      return true
+    end
+  end
+  return false
+end
+
 function M.apply_title(_sess, _title, _opts)
   return false
+end
+
+function M.list_saved_sessions(opts, cb)
+  opts = opts or {}
+  local pcfg = config.get().providers and config.get().providers.copilot or {}
+  local bin = (pcfg.cmd and pcfg.cmd[1]) or "copilot"
+  local cmd = { bin, "sessions", "list", "--json" }
+  if opts.cwd and opts.cwd ~= "" and not opts.all then
+    table.insert(cmd, "--cwd")
+    table.insert(cmd, util.normalize_dir(opts.cwd))
+  end
+
+  local function handle_result(res)
+    if not res or res.code ~= 0 then
+      local err = (res and res.stderr and vim.trim(res.stderr) ~= "" and vim.trim(res.stderr))
+        or "copilot sessions list failed"
+      cb(nil, err)
+      return
+    end
+    local ok, parsed = pcall(vim.json.decode, res.stdout or "")
+    if not ok or type(parsed) ~= "table" then
+      cb(nil, "failed to parse copilot sessions JSON")
+      return
+    end
+    local list = type(parsed.sessions) == "table" and parsed.sessions or {}
+    cb(list, nil)
+  end
+
+  if list_runner_fn then
+    local res = list_runner_fn(cmd, opts)
+    handle_result(res)
+    return
+  end
+
+  local ok_sys, err_sys = pcall(vim.system, cmd, { text = true, timeout = 5000 }, vim.schedule_wrap(function(res)
+    handle_result(res)
+  end))
+  if not ok_sys then
+    cb(nil, tostring(err_sys))
+  end
 end
 
 return M

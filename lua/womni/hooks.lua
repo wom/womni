@@ -25,6 +25,7 @@ local COPILOT_EVENTS = {
   "PostToolUseFailure",
   "PermissionRequest",
   "Notification",
+  "ErrorOccurred",
   "Stop",
   "SessionEnd",
 }

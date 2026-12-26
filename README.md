@@ -38,6 +38,7 @@ Run `:WomniSetupHooks` once to idempotently install `womni` hook entries alongsi
 | `:WomniScrollback` | Open the active tmux session's scrollback in a scratch buffer |
 | `:WomniZoom` | Toggle zoom on the active pane in the current Space |
 | `:WomniSplash` | Show the womni splash screen in the active pane |
+| `:WomniCopilotResume` | Browse and resume a saved GitHub Copilot CLI session |
 | `:WomniReview` | Audit and review detached background sessions (on-demand) |
 | `:WomniSetupHooks` | Idempotently install/update hook entries |
 | `:WomniSpace [name] [dir]` | Create or switch to a Space |
