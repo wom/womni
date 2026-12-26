@@ -8,8 +8,30 @@ local runner_fn = nil
 local TMUX_CONF_CONTENT = table.concat({
   "set -g status off",
   "unbind-key -a",
+  "unbind-key -a -T root",
   "set -g prefix None",
-  "set -g mouse off",
+  "set -g mouse on",
+  "bind-key -n MouseDown1Pane if-shell -F -t = \"#{mouse_any_flag}\" \"send-keys -M\"",
+  "bind-key -n MouseDrag1Pane if-shell -F -t = \"#{mouse_any_flag}\" \"send-keys -M\"",
+  "bind-key -n MouseDown3Pane if-shell -F -t = \"#{mouse_any_flag}\" \"send-keys -M\"",
+  "bind-key -n WheelUpPane if-shell -F -t = \"#{||:#{pane_in_mode},#{||:#{mouse_any_flag},#{alternate_on}}}\" \"send-keys -M\" \"copy-mode -e ; send-keys -M\"",
+  "bind-key -n WheelDownPane if-shell -F -t = \"#{||:#{pane_in_mode},#{||:#{mouse_any_flag},#{alternate_on}}}\" \"send-keys -M\"",
+  "bind-key -n PPage if-shell -F -t = \"#{pane_in_mode}\" \"send-keys -X page-up\" \"if-shell -F -t = '#{alternate_on}' 'send-keys PPage' 'copy-mode -e -u'\"",
+  "bind-key -n S-PPage if-shell -F -t = \"#{pane_in_mode}\" \"send-keys -X page-up\" \"if-shell -F -t = '#{alternate_on}' 'send-keys S-PPage' 'copy-mode -e -u'\"",
+  "bind-key -T copy-mode WheelUpPane send-keys -X -N 3 scroll-up",
+  "bind-key -T copy-mode WheelDownPane send-keys -X -N 3 scroll-down",
+  "bind-key -T copy-mode PPage send-keys -X page-up",
+  "bind-key -T copy-mode NPage send-keys -X page-down",
+  "bind-key -T copy-mode S-PPage send-keys -X page-up",
+  "bind-key -T copy-mode S-NPage send-keys -X page-down",
+  "bind-key -T copy-mode Escape send-keys -X cancel",
+  "bind-key -T copy-mode-vi WheelUpPane send-keys -X -N 3 scroll-up",
+  "bind-key -T copy-mode-vi WheelDownPane send-keys -X -N 3 scroll-down",
+  "bind-key -T copy-mode-vi PPage send-keys -X page-up",
+  "bind-key -T copy-mode-vi NPage send-keys -X page-down",
+  "bind-key -T copy-mode-vi S-PPage send-keys -X page-up",
+  "bind-key -T copy-mode-vi S-NPage send-keys -X page-down",
+  "bind-key -T copy-mode-vi Escape send-keys -X cancel",
   "set -g pane-border-status off",
   "set -g set-titles on",
   "set -g set-titles-string '#{pane_title}'",
@@ -39,7 +61,7 @@ local LIST_FIELDS = {
   "#{pane_current_path}",
   "#{session_id}",
   "#{session_attached_list}",
-  "#{s/\\t/ /:pane_title}",
+  "#{pane_title}",
 }
 
 local LIST_FORMAT = table.concat(LIST_FIELDS, FIELD_SEP)
@@ -192,14 +214,22 @@ function M.source_config(conf_path)
   return true, nil
 end
 
-function M.create_session(opts)
+function M.sync_config()
   local conf_path, conf_err, conf_changed = M.ensure_config()
   if not conf_path then
-    return false, conf_err
+    return nil, conf_err
   end
   if conf_changed then
     -- Reload config into any already-running dedicated server (no-op if no server exists yet)
     M.source_config(conf_path)
+  end
+  return conf_path, nil
+end
+
+function M.create_session(opts)
+  local conf_path, conf_err = M.sync_config()
+  if not conf_path then
+    return false, conf_err
   end
 
   local name = opts.tmux_session or M.session_name(opts.session_id)
@@ -312,6 +342,7 @@ local function parse_session_line(line)
     attached_list = ""
     pane_title = (#parts > 13) and table.concat(parts, " ", 13) or (parts[13] or "")
   end
+  pane_title = (pane_title or ""):gsub("\t", " ")
   return {
     name = parts[1] or "",
     created = created_raw,

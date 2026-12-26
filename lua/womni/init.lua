@@ -16,6 +16,7 @@ local augroup = vim.api.nvim_create_augroup("womni", { clear = true })
 local initialized = false
 local mapped_menu_key = nil
 local mapped_mouse = false
+local mapped_scroll = false
 
 local function wire_callbacks()
   status.set_sidebar_win_fn(sidebar.is_sidebar_win)
@@ -27,7 +28,7 @@ local function wire_callbacks()
     terminal.open_session(sess)
   end)
   sidebar.set_callbacks({
-    open_session = function(sid) actions.open_session(sid) end,
+    open_session = function(sid, opts) actions.open_session(sid, opts) end,
     switch_space = function(spid) actions.select_space(spid) end,
     open_review = function(opts) actions.open_review(opts) end,
     toggle_view = function() actions.toggle_view() end,
@@ -102,6 +103,10 @@ local function register_commands()
   vim.api.nvim_create_user_command("WomniScrollback", function()
     actions.scrollback()
   end, { desc = "Open active tmux session scrollback in a scratch buffer" })
+
+  vim.api.nvim_create_user_command("WomniZoom", function()
+    actions.toggle_zoom()
+  end, { desc = "Toggle zoom on the active womni pane" })
 
   vim.api.nvim_create_user_command("WomniReview", function()
     actions.open_review()
@@ -225,7 +230,9 @@ local function register_keymaps()
     pcall(vim.keymap.del, { "n", "t" }, "<RightMouse>")
     mapped_mouse = false
   end
-  if config.get().click_to_open ~= false then
+  local map_sidebar_mouse = config.get().click_to_open ~= false
+  local map_pane_right = config.get().pane_right_click ~= false
+  if map_sidebar_mouse or map_pane_right then
     local function handle_click(in_terminal)
       local pos = vim.fn.getmousepos()
       if pos and pos.winid and pos.winid > 0 and sidebar.is_sidebar_win(pos.winid) then
@@ -241,7 +248,7 @@ local function register_keymaps()
     end
     local function handle_right_click(in_terminal)
       local pos = vim.fn.getmousepos()
-      if pos and pos.winid and pos.winid > 0 and sidebar.is_sidebar_win(pos.winid) then
+      if map_sidebar_mouse and pos and pos.winid and pos.winid > 0 and sidebar.is_sidebar_win(pos.winid) then
         if pos.line and pos.line >= 1 and pos.wincol and pos.wincol >= 1 and sidebar.has_right_clickable_row(pos.line) then
           local winid, line, screenrow, screencol = pos.winid, pos.line, pos.screenrow, pos.screencol
           vim.schedule(function()
@@ -249,15 +256,70 @@ local function register_keymaps()
           end)
           return in_terminal and "<C-\\><C-n>" or ""
         end
+      elseif map_pane_right
+        and pos and pos.winid and pos.winid > 0
+        and vim.api.nvim_win_is_valid(pos.winid)
+        and not sidebar.is_sidebar_win(pos.winid)
+        and not spaces.is_floating_win(pos.winid)
+      then
+        local tab = vim.api.nvim_win_get_tabpage(pos.winid)
+        local sp = store.get_space_by_tabpage(tab)
+        local buf = vim.api.nvim_win_get_buf(pos.winid)
+        local sess = store.get_session_by_bufnr(buf)
+        if (sp ~= nil or sess ~= nil) and vim.b[buf].womni_right_click_passthrough ~= true then
+          local winid, screenrow, screencol = pos.winid, pos.screenrow, pos.screencol
+          local pre_menu = {
+            win = winid,
+            buf = buf,
+            mode = in_terminal and "t" or vim.api.nvim_get_mode().mode,
+          }
+          vim.schedule(function()
+            menu.open_pane_context(winid, {
+              screenrow = screenrow,
+              screencol = screencol,
+              pre_menu = pre_menu,
+            })
+          end)
+          return in_terminal and "<C-\\><C-n>" or ""
+        end
       end
       return "<RightMouse>"
     end
-    vim.keymap.set("n", "<LeftMouse>", function() return handle_click(false) end, { expr = true, silent = true, desc = "Click womni sidebar row" })
-    vim.keymap.set("t", "<LeftMouse>", function() return handle_click(true) end, { expr = true, silent = true, desc = "Click womni sidebar row" })
-    vim.keymap.set("n", "<RightMouse>", function() return handle_right_click(false) end, { expr = true, silent = true, desc = "Right-click rename womni Space or session" })
-    vim.keymap.set("t", "<RightMouse>", function() return handle_right_click(true) end, { expr = true, silent = true, desc = "Right-click rename womni Space or session" })
+    if map_sidebar_mouse then
+      vim.keymap.set("n", "<LeftMouse>", function() return handle_click(false) end, { expr = true, silent = true, desc = "Click womni sidebar row" })
+      vim.keymap.set("t", "<LeftMouse>", function() return handle_click(true) end, { expr = true, silent = true, desc = "Click womni sidebar row" })
+    end
+    vim.keymap.set("n", "<RightMouse>", function() return handle_right_click(false) end, { expr = true, silent = true, desc = "Right-click womni sidebar or pane menu" })
+    vim.keymap.set("t", "<RightMouse>", function() return handle_right_click(true) end, { expr = true, silent = true, desc = "Right-click womni sidebar or pane menu" })
     mapped_mouse = true
   end
+  if mapped_scroll then
+    pcall(vim.keymap.del, "n", "<ScrollWheelUp>")
+    pcall(vim.keymap.del, "n", "<ScrollWheelDown>")
+    mapped_scroll = false
+  end
+  local function handle_scroll(is_up)
+    local pos = vim.fn.getmousepos()
+    if pos and pos.winid and pos.winid > 0
+      and vim.api.nvim_win_is_valid(pos.winid)
+      and not sidebar.is_sidebar_win(pos.winid)
+      and not spaces.is_floating_win(pos.winid)
+    then
+      local buf = vim.api.nvim_win_get_buf(pos.winid)
+      if store.get_session_by_bufnr(buf) ~= nil and vim.bo[buf].buftype == "terminal" then
+        local col = math.max(1, pos.wincol or 1)
+        local row = math.max(1, pos.winrow or 1)
+        local btn = is_up and 64 or 65
+        if terminal.send_scroll_seq(buf, string.format("\27[<%d;%d;%dM", btn, col, row)) then
+          return ""
+        end
+      end
+    end
+    return is_up and "<ScrollWheelUp>" or "<ScrollWheelDown>"
+  end
+  vim.keymap.set("n", "<ScrollWheelUp>", function() return handle_scroll(true) end, { expr = true, silent = true, desc = "Scroll womni tmux pane up" })
+  vim.keymap.set("n", "<ScrollWheelDown>", function() return handle_scroll(false) end, { expr = true, silent = true, desc = "Scroll womni tmux pane down" })
+  mapped_scroll = true
 end
 
 local function register_autocmds()
@@ -293,6 +355,12 @@ local function register_autocmds()
         terminal.sync_buf_title(ev.buf)
       end
       status.acknowledge_viewed()
+      if sidebar.is_open() then
+        local cur_win = vim.api.nvim_get_current_win()
+        if not sidebar.is_sidebar_win(cur_win) and not spaces.is_floating_win(cur_win) then
+          sidebar.render()
+        end
+      end
     end,
   })
 

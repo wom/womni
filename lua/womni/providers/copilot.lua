@@ -87,7 +87,7 @@ local function apply_state_event(sess, ev)
     sess.active_request_id = nil
     status.transition(sess, "working", { ts = ts })
     changed = true
-  elseif ev_type == "assistant.turn_end" or ev_type == "session.task_complete" then
+  elseif ev_type == "session.task_complete" then
     sess.pending_requests = nil
     sess.active_request_id = nil
     status.transition(sess, "done", { ts = ts })

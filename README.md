@@ -13,6 +13,8 @@ Standalone Neovim Lua plugin for managing concurrent **Codex**, **Copilot**, and
 ```lua
 require("womni").setup({
   default_view = "agents",      -- "agents" | "spaces"
+  open_mode = "reuse",          -- "reuse" | "vsplit"
+  pane_right_click = true,      -- right-click main panes for split/zoom/close menu
   sidebar_width = 36,
   menu_key = "<M-a>",           -- global chord in Normal & Terminal mode
   tmux_socket = "womni",        -- private tmux server socket name
@@ -34,6 +36,7 @@ Run `:WomniSetupHooks` once to idempotently install `womni` hook entries alongsi
 | `:WomniNextDone` | Jump to the oldest unread `Done` agent across all Spaces |
 | `:WomniBack` | Return to the pre-triage Space and exact pane |
 | `:WomniScrollback` | Open the active tmux session's scrollback in a scratch buffer |
+| `:WomniZoom` | Toggle zoom on the active pane in the current Space |
 | `:WomniReview` | Audit and review detached background sessions |
 | `:WomniSetupHooks` | Idempotently install/update hook entries |
 | `:WomniSpace [name] [dir]` | Create or switch to a Space |

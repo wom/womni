@@ -246,7 +246,7 @@ H.test("jumping to Agent B in Space 2 does not acknowledge unread Done on siblin
   local sp2 = spaces.create_space("sibling_test", env.space_b)
   spaces.switch_space(sp2.id)
   local a_done = terminal.start_session({ space = sp2, provider = "codex" })
-  local b_need = terminal.start_session({ space = sp2, provider = "copilot" })
+  local b_need = terminal.start_session({ space = sp2, provider = "copilot", force_split = true })
   a_done.status = "done"
   a_done.done_since = 100
   b_need.status = "needs_you"
@@ -500,7 +500,7 @@ H.test("next_needs_you cycles and set_tab_tcd does not acknowledge background Do
   H.assert_eq(bg_done.status, "done", "set_tab_tcd did not trigger TabEnter/acknowledge Done")
 
   local n1 = terminal.start_session({ space = sp1, provider = "codex" })
-  local n2 = terminal.start_session({ space = sp1, provider = "copilot" })
+  local n2 = terminal.start_session({ space = sp1, provider = "copilot", force_split = true })
   n1.status = "needs_you"; n1.needs_you_since = 10
   n2.status = "needs_you"; n2.needs_you_since = 20
   local w1 = spaces.find_win_with_buf(sp1.tabpage, n1.bufnr)
@@ -508,6 +508,123 @@ H.test("next_needs_you cycles and set_tab_tcd does not acknowledge background Do
   status.set_ui_focused(true)
   local cycled = status.next_needs_you()
   H.assert_eq(cycled.id, n2.id, "next_needs_you cycled to n2 when n1 is viewed")
+end)
+
+H.test("same-Space triage next_input and back restore reused session buffer", function()
+  for _, s in ipairs(store.all_sessions()) do
+    s.status = "idle"
+    s.needs_you_since = nil
+  end
+  local sp = spaces.create_space("reuse_triage", env.space_a)
+  spaces.switch_space(sp.id)
+  local s1 = terminal.start_session({ space = sp, provider = "codex" })
+  local s2 = terminal.start_session({ space = sp, provider = "copilot" })
+  -- Switch back to s1 in the single reused pane
+  actions.open_session(s1.id)
+  H.assert_eq(vim.api.nvim_get_current_buf(), s1.bufnr, "s1 focused in single pane")
+  H.assert_eq(#spaces.main_windows(sp.tabpage), 1, "still single main pane")
+
+  s2.status = "needs_you"
+  s2.needs_you_since = 100
+  local jumped = actions.next_input()
+  H.assert_eq(jumped.id, s2.id, "jumped to s2")
+  H.assert_eq(vim.api.nvim_get_current_buf(), s2.bufnr, "s2 swapped into reused pane")
+  H.assert_eq(#spaces.main_windows(sp.tabpage), 1, "jump reused pane without splitting")
+
+  H.assert_true(actions.back(), "back succeeded")
+  H.assert_eq(vim.api.nvim_get_current_buf(), s1.bufnr, "back restored s1 into reused pane")
+end)
+
+H.test("shell-hosted agent promotes active_provider, tracks triage/sidebar, reverts on SessionEnd, and preserves 't' in pane_title", function()
+  local sidebar = require("womni.sidebar")
+  local tmux = require("womni.tmux")
+  for _, s in ipairs(store.all_sessions()) do
+    s.status = "idle"
+    s.needs_you_since = nil
+    s.active_provider = nil
+  end
+  local sp = spaces.create_space("sh_ag", env.space_a)
+  spaces.switch_space(sp.id)
+  local sess = terminal.start_session({ space = sp, provider = "shell" })
+  H.assert_eq(sess.provider, "shell")
+  H.assert_eq(sess.active_provider, nil)
+
+  -- Replay Copilot hook events onto the shell session's run_id
+  local jpath = journal.journal_path(sess.run_id)
+  status.set_ui_focused(false)
+  local events = {
+    { event_id = "sa1", provider = "copilot", run_id = sess.run_id, event = "SessionStart", native_id = "cop-in-shell", ts = 100 },
+    { event_id = "sa2", provider = "copilot", run_id = sess.run_id, event = "UserPromptSubmit", native_id = "cop-in-shell", ts = 101 },
+  }
+  local lines = {}
+  for _, ev in ipairs(events) do table.insert(lines, vim.json.encode(ev)) end
+  util.atomic_write_file(jpath, table.concat(lines, "\n") .. "\n")
+  journal.replay_run(sess.run_id)
+  H.assert_eq(sess.provider, "shell", "base provider remains shell")
+  H.assert_eq(sess.active_provider, "copilot", "active_provider promoted to copilot")
+  H.assert_eq(sess.native_id, "cop-in-shell", "native_id captured")
+  H.assert_eq(sess.status, "working", "working status tracked")
+
+  -- Needs you notification shows up in triage and Agents sidebar view
+  local cur = util.read_file(jpath)
+  util.atomic_write_file(jpath, cur .. vim.json.encode({
+    event_id = "sa3", provider = "copilot", run_id = sess.run_id,
+    event = "Notification", notification_type = "permission_prompt", native_id = "cop-in-shell", ts = 102,
+  }) .. "\n")
+  journal.replay_run(sess.run_id)
+  H.assert_eq(sess.status, "needs_you", "needs_you tracked inside shell")
+  H.assert_eq(status.next_needs_you().id, sess.id, "triage finds shell-hosted agent")
+
+  store.state.sidebar_view = "agents"
+  sidebar.open()
+  sidebar.render()
+  local agents_txt = table.concat(vim.api.nvim_buf_get_lines(sidebar.get_bufnr(), 0, -1, false), "\n")
+  H.assert_contains(agents_txt, "sh_ag · Copilot", "Agents view displays shell-hosted Copilot")
+
+  -- Stop -> done (since UI unfocused)
+  cur = util.read_file(jpath)
+  util.atomic_write_file(jpath, cur .. vim.json.encode({
+    event_id = "sa4", provider = "copilot", run_id = sess.run_id,
+    event = "Stop", native_id = "cop-in-shell", ts = 103,
+  }) .. "\n")
+  journal.replay_run(sess.run_id)
+  H.assert_eq(sess.status, "done", "Stop marks shell-hosted agent done")
+
+  -- SessionEnd reverts session back to plain Shell
+  cur = util.read_file(jpath)
+  util.atomic_write_file(jpath, cur .. vim.json.encode({
+    event_id = "sa5", provider = "copilot", run_id = sess.run_id,
+    event = "SessionEnd", native_id = "cop-in-shell", ts = 104,
+  }) .. "\n")
+  journal.replay_run(sess.run_id)
+  H.assert_eq(sess.active_provider, nil, "SessionEnd cleared active_provider")
+  H.assert_eq(sess.native_id, nil, "SessionEnd cleared native_id")
+  H.assert_eq(sess.status, "idle", "SessionEnd reverted status to idle")
+  status.set_ui_focused(true)
+
+  sidebar.render()
+  local agents_after = table.concat(vim.api.nvim_buf_get_lines(sidebar.get_bufnr(), 0, -1, false), "\n")
+  H.assert_not_contains(agents_after, "sh_ag", "reverted Shell excluded from Agents view")
+
+  -- Verify tmux list-sessions format preserves literal 't' and Lua normalizes tabs
+  local seen_fmt = nil
+  local sep = tmux.field_separator()
+  tmux.set_runner(function(argv)
+    for i = 1, #argv - 1 do
+      if argv[i] == "-F" then
+        seen_fmt = argv[i + 1]
+      end
+    end
+    local row = table.concat({
+      sess.tmux_session, "1700000000", "0", "0", "",
+      "1", sess.id, sp.id, sess.run_id, "shell", env.space_a, env.space_a,
+      "$1", "", "Implement 30s Wait\t- GitHub Copilot",
+    }, sep)
+    return { code = 0, stdout = row .. "\n", stderr = "" }
+  end)
+  local list = tmux.list_sessions()
+  H.assert_true(seen_fmt ~= nil and seen_fmt:find("s/\\t/ /", 1, true) == nil, "LIST_FORMAT does not strip literal 't'")
+  H.assert_eq(list[1].pane_title, "Implement 30s Wait - GitHub Copilot", "pane_title preserves 't' and replaces tab")
 end)
 
 H.summary("test_status_triage")

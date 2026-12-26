@@ -11,7 +11,7 @@ local ctx = H.setup_fresh_womni(env)
 H.test("atomic save/load persists Spaces, sidebar view, and excludes runtime fields", function()
   local sp1 = spaces.create_space("alpha", env.space_a)
   local s1 = terminal.start_session({ space = sp1, provider = "codex", cwd = env.space_a })
-  local s2 = terminal.start_session({ space = sp1, provider = "copilot", cwd = env.space_a })
+  local s2 = terminal.start_session({ space = sp1, provider = "copilot", cwd = env.space_a, force_split = true })
   s1.native_id = "codex-conv-A"
   s2.native_id = "copilot-conv-B"
   s1.status = "needs_you"
@@ -277,7 +277,7 @@ H.test("apply_layout_node does not leak listed [No Name] buffers", function()
   H.setup_fresh_womni(env_b)
   local sp = spaces.create_space("noleak", env_b.space_a)
   terminal.start_session({ space = sp, provider = "codex" })
-  terminal.start_session({ space = sp, provider = "shell" })
+  terminal.start_session({ space = sp, provider = "shell", force_split = true })
   spaces.snapshot_layout(sp)
   local function listed_unnamed_count()
     local c = 0

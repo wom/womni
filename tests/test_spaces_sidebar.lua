@@ -48,6 +48,13 @@ H.test("terminal launch passes explicit cwd and leaves :tcd untouched", function
   H.assert_contains(conf, "history-limit 50000")
   H.assert_contains(conf, "remain-on-exit failed")
   H.assert_contains(conf, 'terminal-features ",*:RGB"')
+  H.assert_contains(conf, "set -g mouse on")
+  H.assert_contains(conf, "unbind-key -a -T root")
+  H.assert_contains(conf, "WheelUpPane")
+  H.assert_contains(conf, "WheelDownPane")
+  H.assert_contains(conf, "PPage")
+  H.assert_contains(conf, "S-PPage")
+  H.assert_contains(conf, "copy-mode -e")
   -- Verify exact-target "=" prefix on attach/kill/capture commands
   local acmd = tmux.attach_cmd(sess.tmux_session)
   H.assert_eq(acmd[#acmd], "=" .. sess.tmux_session, "attach uses exact target prefix")
@@ -224,6 +231,7 @@ H.test("scrollback captures tmux history into read-only scratch buffer", functio
   local txt = table.concat(vim.api.nvim_buf_get_lines(buf, 0, -1, false), "\n")
   H.assert_contains(txt, "line-one")
   H.assert_contains(txt, "line-two")
+  H.assert_eq(vim.api.nvim_get_current_line(), "line-two", "scrollback cursor jumps to last non-empty line")
 end)
 
 H.test("reopening a hidden split opens in main area without replacing sidebar", function()
@@ -502,6 +510,192 @@ H.test("menu from sidebar acts on selected session, toggle_sidebar bootstraps au
   vim.wait(100, function() return false end, 10)
   H.assert_true(sidebar.is_open(), "sidebar remained open after :tabclose")
   H.assert_true(sidebar.find_win_in_tab(sp1.tabpage) ~= nil, "sp1 sidebar window survived")
+end)
+
+H.test("open_mode reuse swaps in place, protects code files, supports explicit splits and vsplit mode", function()
+  local env4 = H.new_temp_env()
+  H.setup_fresh_womni(env4)
+  local config = require("womni.config")
+  local sp = spaces.create_space("swap-sp", env4.space_a)
+  spaces.switch_space(sp.id)
+  sidebar.open()
+
+  -- Default open_mode = "reuse": starting two sessions reuses the single main pane
+  local s1 = terminal.start_session({ space = sp, provider = "codex" })
+  local s2 = terminal.start_session({ space = sp, provider = "copilot" })
+  H.assert_eq(#spaces.main_windows(sp.tabpage), 1, "two sessions share one main pane")
+  H.assert_eq(vim.api.nvim_get_current_buf(), s2.bufnr, "s2 is active in main pane")
+  H.assert_true(vim.api.nvim_buf_is_valid(s1.bufnr), "hidden s1 buffer kept alive")
+
+  -- Sidebar shows visibility indicator for focused session (s2) and not hidden session (s1)
+  store.state.sidebar_view = "spaces"
+  sidebar.render()
+  local sb_txt = table.concat(vim.api.nvim_buf_get_lines(sidebar.get_bufnr(), 0, -1, false), "\n")
+  H.assert_contains(sb_txt, "▸", "focused session has ▸ indicator")
+  local s1_row, s2_row
+  for idx, item in ipairs(sidebar.row_meta_snapshot()) do
+    if item.kind == "session" and item.id == s1.id then s1_row = idx end
+    if item.kind == "session" and item.id == s2.id then s2_row = idx end
+  end
+  local s1_line = vim.api.nvim_buf_get_lines(sidebar.get_bufnr(), s1_row - 1, s1_row, false)[1]
+  local s2_line = vim.api.nvim_buf_get_lines(sidebar.get_bufnr(), s2_row - 1, s2_row, false)[1]
+  H.assert_not_contains(s1_line, "▸", "hidden s1 does not have ▸")
+  H.assert_contains(s2_line, "▸", "focused s2 has ▸")
+
+  -- Switching back to s1 swaps in place without splitting
+  actions.open_session(s1.id)
+  H.assert_eq(#spaces.main_windows(sp.tabpage), 1, "switching back swaps in place")
+  H.assert_eq(vim.api.nvim_get_current_buf(), s1.bufnr, "s1 now active")
+
+  -- Explicit vertical split and horizontal split
+  actions.open_session(s2.id, { force_split = true, split_cmd = "rightbelow vsplit" })
+  H.assert_eq(#spaces.main_windows(sp.tabpage), 2, "explicit vsplit created 2nd pane")
+  local w_s2 = spaces.find_win_with_buf(sp.tabpage, s2.bufnr)
+  local w_s1 = spaces.find_win_with_buf(sp.tabpage, s1.bufnr)
+  H.assert_true(w_s1 ~= nil and w_s2 ~= nil, "both sessions visible")
+  local s3 = terminal.start_session({ space = sp, provider = "shell", force_split = true, split_cmd = "rightbelow split" })
+  H.assert_eq(#spaces.main_windows(sp.tabpage), 3, "explicit hsplit created 3rd pane")
+  H.assert_true(spaces.find_win_with_buf(sp.tabpage, s3.bufnr) ~= nil, "shell visible in split")
+
+  -- Protect code files: opening a session while focused on a named file splits once, then reuses session pane
+  local sp_code = spaces.create_space("code-sp", env4.space_b)
+  spaces.switch_space(sp_code.id)
+  local fpath = vim.fs.joinpath(env4.space_b, "main.lua")
+  require("womni.util").atomic_write_file(fpath, "return 1\n")
+  local code_buf = vim.fn.bufadd(fpath)
+  vim.fn.bufload(code_buf)
+  local code_win = spaces.main_windows(sp_code.tabpage)[1]
+  vim.api.nvim_win_set_buf(code_win, code_buf)
+  sp_code.last_win = code_win
+  local c1 = terminal.start_session({ space = sp_code, provider = "codex" })
+  H.assert_eq(#spaces.main_windows(sp_code.tabpage), 2, "split once next to code file")
+  H.assert_eq(vim.api.nvim_win_get_buf(code_win), code_buf, "code buffer protected")
+  -- Refocus code buffer and start another session -> reuses c1's session pane instead of splitting again
+  vim.api.nvim_set_current_win(code_win)
+  sp_code.last_win = code_win
+  local c2 = terminal.start_session({ space = sp_code, provider = "copilot" })
+  H.assert_eq(#spaces.main_windows(sp_code.tabpage), 2, "reused existing session pane next to code file")
+  H.assert_eq(vim.api.nvim_win_get_buf(code_win), code_buf, "code buffer still intact")
+  H.assert_true(spaces.find_win_with_buf(sp_code.tabpage, c2.bufnr) ~= nil, "c2 shown in session pane")
+  H.assert_true(vim.api.nvim_buf_is_valid(c1.bufnr), "c1 kept alive in background")
+
+  -- open_mode = "vsplit" preserves legacy split-on-open behavior
+  config.get().open_mode = "vsplit"
+  local sp_v = spaces.create_space("vsplit-sp", env4.override_dir)
+  spaces.switch_space(sp_v.id)
+  terminal.start_session({ space = sp_v, provider = "codex" })
+  terminal.start_session({ space = sp_v, provider = "copilot" })
+  H.assert_eq(#spaces.main_windows(sp_v.tabpage), 2, "open_mode=vsplit splits on 2nd session")
+  config.get().open_mode = "reuse"
+end)
+
+H.test("pane context menu, split picker, zoom/unzoom, close pane, and right-click passthrough", function()
+  local env5 = H.new_temp_env()
+  H.setup_fresh_womni(env5)
+  local sp = spaces.create_space("pane-sp", env5.space_a)
+  spaces.switch_space(sp.id)
+  sidebar.open()
+
+  local s1 = terminal.start_session({ space = sp, provider = "codex" })
+  local s2 = terminal.start_session({ space = sp, provider = "copilot" })
+  actions.open_session(s1.id)
+  local main_win = spaces.main_windows(sp.tabpage)[1]
+
+  -- Open pane context menu on s1
+  local mwin, mbuf = menu.open_pane_context(main_win, { screenrow = 5, screencol = 10 })
+  H.assert_true(mwin ~= nil and vim.api.nvim_win_is_valid(mwin), "pane context menu opened")
+  local mtxt = table.concat(vim.api.nvim_buf_get_lines(mbuf, 0, -1, false), "\n")
+  H.assert_contains(mtxt, "[r] Rename")
+  H.assert_contains(mtxt, "[v] Split right")
+  H.assert_contains(mtxt, "[s] Split down")
+  H.assert_contains(mtxt, "[p] Paste")
+  H.assert_contains(mtxt, "[L] Scrollback")
+  H.assert_contains(mtxt, "[m] Send right-clicks to pane")
+  H.assert_contains(mtxt, "[c] Close pane")
+  H.assert_contains(mtxt, "[x] Stop session")
+  menu.close()
+
+  -- Open split picker via Split right: shows hidden session s2 + new providers
+  local pwin, pbuf = menu.open_split_picker(sp.id, { target_win = main_win, split_cmd = "rightbelow vsplit" })
+  H.assert_true(pwin ~= nil and vim.api.nvim_win_is_valid(pwin), "split picker opened")
+  local ptxt = table.concat(vim.api.nvim_buf_get_lines(pbuf, 0, -1, false), "\n")
+  H.assert_contains(ptxt, "[1]", "hidden session listed as [1]")
+  H.assert_contains(ptxt, "Copilot", "hidden Copilot session listed")
+  H.assert_contains(ptxt, "[t] New Shell", "new shell option listed")
+  -- Press 1 to open hidden s2 in vertical split
+  vim.api.nvim_feedkeys("1", "x", false)
+  H.assert_eq(#spaces.main_windows(sp.tabpage), 2, "split picker opened s2 in vertical split")
+  H.assert_true(spaces.find_win_with_buf(sp.tabpage, s1.bufnr) ~= nil, "s1 still visible")
+  H.assert_true(spaces.find_win_with_buf(sp.tabpage, s2.bufnr) ~= nil, "s2 visible in new split")
+
+  -- Zoom / Unzoom preserves layout across snapshot_layout while zoomed
+  local w_s1 = spaces.find_win_with_buf(sp.tabpage, s1.bufnr)
+  H.assert_true(actions.toggle_zoom(w_s1), "zoom succeeded")
+  H.assert_true(spaces.is_zoomed(sp), "space marked zoomed")
+  H.assert_eq(#spaces.main_windows(sp.tabpage), 1, "only zoomed pane visible")
+  local snap = spaces.snapshot_layout(sp)
+  H.assert_eq(snap.type, "row", "snapshot_layout while zoomed preserved pre-zoom row layout")
+  H.assert_true(actions.toggle_zoom(w_s1), "unzoom succeeded")
+  H.assert_false(spaces.is_zoomed(sp), "space no longer zoomed")
+  H.assert_eq(#spaces.main_windows(sp.tabpage), 2, "unzoom restored both splits")
+
+  -- Close extra pane keeps session alive in background
+  local w_s2 = spaces.find_win_with_buf(sp.tabpage, s2.bufnr)
+  H.assert_true(actions.close_pane(w_s2), "close extra pane succeeded")
+  H.assert_eq(#spaces.main_windows(sp.tabpage), 1, "one pane remains")
+  H.assert_true(vim.api.nvim_buf_is_valid(s2.bufnr) and s2.status ~= "stopped", "closed pane session stayed alive")
+
+  -- Closing lone pane hides session with scratch buffer while keeping sidebar intact
+  local lone_win = spaces.main_windows(sp.tabpage)[1]
+  H.assert_true(actions.close_pane(lone_win), "close lone pane succeeded")
+  H.assert_eq(#spaces.main_windows(sp.tabpage), 1, "main pane kept open")
+  H.assert_true(sidebar.find_win_in_tab(sp.tabpage) ~= nil, "sidebar remained open")
+  H.assert_true(vim.api.nvim_buf_get_name(vim.api.nvim_win_get_buf(lone_win)) == "", "replaced with empty scratch")
+  H.assert_true(vim.api.nvim_buf_is_valid(s1.bufnr) and s1.status ~= "stopped", "s1 stayed alive")
+
+  -- Toggle right-click passthrough and verify sidebar session context menu exposes Intercept right-clicks
+  H.assert_true(actions.toggle_right_click_passthrough(s1.bufnr), "passthrough enabled")
+  H.assert_true(vim.b[s1.bufnr].womni_right_click_passthrough, "buffer flag set")
+  menu.open_context({ kind = "session", id = s1.id })
+  local ctx_txt = table.concat(vim.api.nvim_buf_get_lines(vim.api.nvim_get_current_buf(), 0, -1, false), "\n")
+  H.assert_contains(ctx_txt, "[v] Open in vertical split", "sidebar context menu has vsplit")
+  H.assert_contains(ctx_txt, "[s] Open in horizontal split", "sidebar context menu has hsplit")
+  H.assert_contains(ctx_txt, "[m] Intercept right-clicks", "sidebar context menu can turn passthrough back off")
+  menu.close()
+  H.assert_false(actions.toggle_right_click_passthrough(s1.bufnr), "passthrough disabled")
+end)
+
+H.test("session buffer maps Normal-mode paging keys and tmux.sync_config reloads on change", function()
+  local env6 = H.new_temp_env()
+  local ctx6 = H.setup_fresh_womni(env6)
+  local sp = spaces.create_space("scroll-sp", env6.space_a)
+  local sess = terminal.start_session({ space = sp, provider = "shell" })
+  local maps = vim.api.nvim_buf_get_keymap(sess.bufnr, "n")
+  local seen = {}
+  for _, m in ipairs(maps) do
+    seen[m.lhs] = true
+  end
+  H.assert_true(seen["<PageUp>"], "PageUp mapped in Normal mode")
+  H.assert_true(seen["<PageDown>"], "PageDown mapped in Normal mode")
+  H.assert_true(seen["<S-PageUp>"], "S-PageUp mapped in Normal mode")
+  H.assert_true(seen["<S-PageDown>"], "S-PageDown mapped in Normal mode")
+
+  -- Mutate tmux.conf on disk and verify sync_config triggers source-file
+  local conf_path = require("womni.config").tmux_conf_path()
+  require("womni.util").atomic_write_file(conf_path, "# stale conf\n")
+  local before_cmds = #ctx6.mock_server.commands
+  local ok_path, sync_err = tmux.sync_config()
+  H.assert_true(ok_path ~= nil, sync_err)
+  local saw_source = false
+  for i = before_cmds + 1, #ctx6.mock_server.commands do
+    for _, a in ipairs(ctx6.mock_server.commands[i]) do
+      if a == "source-file" then
+        saw_source = true
+        break
+      end
+    end
+  end
+  H.assert_true(saw_source, "sync_config issued source-file after tmux.conf changed")
 end)
 
 H.summary("test_spaces_sidebar")

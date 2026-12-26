@@ -10,6 +10,17 @@ local sidebar_sync_fn = nil
 local placeholder_resume_fn = nil
 local win_closed_guard = false
 local partial_layout = {}
+local zoom_state = {}
+
+function M.is_zoomed(space)
+  return space ~= nil and zoom_state[space.id] ~= nil
+end
+
+function M.clear_zoom(space)
+  if space then
+    zoom_state[space.id] = nil
+  end
+end
 
 function M.set_sidebar_callbacks(opts)
   sidebar_win_fn = opts.is_sidebar_win
@@ -240,6 +251,11 @@ end
 function M.snapshot_layout(space)
   if not space or not space.tabpage or not vim.api.nvim_tabpage_is_valid(space.tabpage) then
     return space and space.layout or nil
+  end
+  if zoom_state[space.id] then
+    -- Preserve pre-zoom split layout so TabLeave/VimLeavePre while zoomed doesn't clobber it
+    space.layout = zoom_state[space.id].layout
+    return space.layout
   end
   if partial_layout[space.id] then
     -- Preserve full saved layout when the window was too small to restore every split
@@ -578,6 +594,31 @@ local function is_replaceable_buf(buf)
   return name == "" and not modified and empty_content and vim.bo[buf].buftype == ""
 end
 
+local function is_womni_pane_buf(buf)
+  if not buf or not vim.api.nvim_buf_is_valid(buf) then
+    return false
+  end
+  if vim.b[buf].womni_session_id ~= nil then
+    return true
+  end
+  if store.get_session_by_bufnr(buf) ~= nil then
+    return true
+  end
+  if vim.bo[buf].filetype == "womni_placeholder" then
+    return true
+  end
+  return is_replaceable_buf(buf)
+end
+
+local function find_reusable_session_win(mains)
+  for _, w in ipairs(mains) do
+    if vim.api.nvim_win_is_valid(w) and is_womni_pane_buf(vim.api.nvim_win_get_buf(w)) then
+      return w
+    end
+  end
+  return nil
+end
+
 -- Guarantees buffer opens/focuses in the Space's main area, NEVER replacing the sidebar.
 function M.open_in_main_area(space, bufnr, opts)
   opts = opts or {}
@@ -606,11 +647,25 @@ function M.open_in_main_area(space, bufnr, opts)
     return w
   end
 
-  local anchor = (space.last_win and vim.api.nvim_win_is_valid(space.last_win) and not M.is_sidebar_win(space.last_win))
-    and space.last_win
-    or mains[1]
+  local anchor = mains[1]
+  if opts.target_win
+    and vim.api.nvim_win_is_valid(opts.target_win)
+    and vim.api.nvim_win_get_tabpage(opts.target_win) == tab
+    and not M.is_sidebar_win(opts.target_win)
+    and not M.is_floating_win(opts.target_win)
+  then
+    anchor = opts.target_win
+  elseif space.last_win
+    and vim.api.nvim_win_is_valid(space.last_win)
+    and vim.api.nvim_win_get_tabpage(space.last_win) == tab
+    and not M.is_sidebar_win(space.last_win)
+    and not M.is_floating_win(space.last_win)
+  then
+    anchor = space.last_win
+  end
 
-  if opts.reuse_placeholder_bufnr then
+  local explicit_split = opts.force_split == true or (opts.split_cmd ~= nil and opts.split_cmd ~= "")
+  if opts.reuse_placeholder_bufnr and not explicit_split then
     local pw = M.find_win_with_buf(tab, opts.reuse_placeholder_bufnr)
     if pw then
       vim.api.nvim_win_set_buf(pw, bufnr)
@@ -620,19 +675,142 @@ function M.open_in_main_area(space, bufnr, opts)
     end
   end
 
-  if not opts.force_split and is_replaceable_buf(vim.api.nvim_win_get_buf(anchor)) then
-    vim.api.nvim_win_set_buf(anchor, bufnr)
-    vim.api.nvim_set_current_win(anchor)
-    space.last_win = anchor
-    return anchor
+  local mode = opts.open_mode or config.get().open_mode or "reuse"
+  local want_split = false
+  local target_win = anchor
+
+  if explicit_split then
+    want_split = true
+  elseif mode == "vsplit" then
+    if not is_replaceable_buf(vim.api.nvim_win_get_buf(anchor)) then
+      want_split = true
+    end
+  else
+    if is_womni_pane_buf(vim.api.nvim_win_get_buf(anchor)) then
+      want_split = false
+      target_win = anchor
+    else
+      local reusable = find_reusable_session_win(mains)
+      if reusable then
+        want_split = false
+        target_win = reusable
+      else
+        want_split = true
+      end
+    end
   end
 
+  if not want_split then
+    vim.api.nvim_win_set_buf(target_win, bufnr)
+    vim.api.nvim_set_current_win(target_win)
+    space.last_win = target_win
+    return target_win
+  end
+
+  M.clear_zoom(space)
   vim.api.nvim_set_current_win(anchor)
   vim.cmd(opts.split_cmd or "rightbelow vsplit")
   local new_win = vim.api.nvim_get_current_win()
   vim.api.nvim_win_set_buf(new_win, bufnr)
+  reset_main_win_opts(new_win)
   space.last_win = new_win
   return new_win
+end
+
+function M.toggle_zoom(space, target_win)
+  if not space or not space.tabpage or not vim.api.nvim_tabpage_is_valid(space.tabpage) then
+    return false, "no active space"
+  end
+  if zoom_state[space.id] then
+    local saved = zoom_state[space.id]
+    zoom_state[space.id] = nil
+    space.layout = saved.layout
+    space.last_focused = saved.last_focused
+    M.restore_layout(space)
+    return true, "unzoomed"
+  end
+  local mains = M.main_windows(space.tabpage)
+  if #mains <= 1 then
+    return false, "only one pane open"
+  end
+  local win = mains[1]
+  if target_win
+    and vim.api.nvim_win_is_valid(target_win)
+    and vim.api.nvim_win_get_tabpage(target_win) == space.tabpage
+    and not M.is_sidebar_win(target_win)
+    and not M.is_floating_win(target_win)
+  then
+    win = target_win
+  elseif space.last_win
+    and vim.api.nvim_win_is_valid(space.last_win)
+    and vim.api.nvim_win_get_tabpage(space.last_win) == space.tabpage
+    and not M.is_sidebar_win(space.last_win)
+    and not M.is_floating_win(space.last_win)
+  then
+    win = space.last_win
+  end
+  local snap = M.snapshot_layout(space)
+  zoom_state[space.id] = {
+    layout = vim.deepcopy(snap),
+    last_focused = describe_win(win),
+  }
+  for _, w in ipairs(mains) do
+    if w ~= win and vim.api.nvim_win_is_valid(w) then
+      pcall(vim.api.nvim_win_close, w, true)
+    end
+  end
+  if vim.api.nvim_win_is_valid(win) then
+    vim.api.nvim_set_current_win(win)
+    space.last_win = win
+  end
+  return true, "zoomed"
+end
+
+function M.close_pane(space, target_win)
+  local tab = (space and space.tabpage and vim.api.nvim_tabpage_is_valid(space.tabpage))
+    and space.tabpage
+    or vim.api.nvim_get_current_tabpage()
+  local mains = M.main_windows(tab)
+  local win = mains[1]
+  if target_win
+    and vim.api.nvim_win_is_valid(target_win)
+    and not M.is_sidebar_win(target_win)
+    and not M.is_floating_win(target_win)
+  then
+    win = target_win
+  elseif space and space.last_win
+    and vim.api.nvim_win_is_valid(space.last_win)
+    and vim.api.nvim_win_get_tabpage(space.last_win) == tab
+    and not M.is_sidebar_win(space.last_win)
+    and not M.is_floating_win(space.last_win)
+  then
+    win = space.last_win
+  end
+  if not win or not vim.api.nvim_win_is_valid(win) then
+    return false, "no pane to close"
+  end
+  if space then
+    M.clear_zoom(space)
+  end
+  mains = M.main_windows(tab)
+  if #mains > 1 then
+    pcall(vim.api.nvim_win_close, win, true)
+    local after = M.main_windows(tab)
+    if after[1] and vim.api.nvim_win_is_valid(after[1]) then
+      vim.api.nvim_set_current_win(after[1])
+      if space then
+        space.last_win = after[1]
+      end
+    end
+    return true, "closed"
+  end
+  local scratch = make_empty_scratch()
+  vim.api.nvim_win_set_buf(win, scratch)
+  vim.api.nvim_set_current_win(win)
+  if space then
+    space.last_win = win
+  end
+  return true, "hidden"
 end
 
 function M.on_win_enter()
@@ -756,6 +934,7 @@ function M.close_space_tabpage(sp, opts)
   end
   sp.tabpage = nil
   sp.last_win = nil
+  zoom_state[sp.id] = nil
 end
 
 return M

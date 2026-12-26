@@ -79,7 +79,7 @@ function M.row_title(sess)
   if sess.term_title and sess.term_title ~= "" then
     return sess.term_title
   end
-  return providers.provider_meta(sess.provider).label
+  return providers.provider_meta(providers.effective_provider(sess)).label
 end
 
 local function status_glyph(st)
@@ -107,7 +107,7 @@ end
 
 local function has_working_agent()
   for _, sess in pairs(store.state.sessions) do
-    if providers.is_agent(sess.provider) and sess.status == "working" then
+    if providers.is_session_agent(sess) and sess.status == "working" then
       return true
     end
   end
@@ -157,8 +157,48 @@ local function ensure_timer()
   end))
 end
 
+local function visible_session_map()
+  local map = {}
+  local cur_tab = vim.api.nvim_get_current_tabpage()
+  if not vim.api.nvim_tabpage_is_valid(cur_tab) then
+    return map
+  end
+  local cur_win = vim.api.nvim_get_current_win()
+  local active_main = nil
+  local function is_floating(w)
+    local cfg = vim.api.nvim_win_get_config(w)
+    return cfg and cfg.relative and cfg.relative ~= ""
+  end
+  if vim.api.nvim_win_is_valid(cur_win) and not M.is_sidebar_win(cur_win) and not is_floating(cur_win) then
+    active_main = cur_win
+  else
+    local sp = store.get_space_by_tabpage(cur_tab)
+    if sp and sp.last_win and vim.api.nvim_win_is_valid(sp.last_win)
+      and vim.api.nvim_win_get_tabpage(sp.last_win) == cur_tab
+      and not M.is_sidebar_win(sp.last_win) and not is_floating(sp.last_win)
+    then
+      active_main = sp.last_win
+    end
+  end
+  for _, w in ipairs(vim.api.nvim_tabpage_list_wins(cur_tab)) do
+    if vim.api.nvim_win_is_valid(w) and not M.is_sidebar_win(w) and not is_floating(w) then
+      local buf = vim.api.nvim_win_get_buf(w)
+      local sess = store.get_session_by_bufnr(buf)
+      if sess then
+        if w == active_main then
+          map[sess.id] = "focused"
+        elseif map[sess.id] ~= "focused" then
+          map[sess.id] = "visible"
+        end
+      end
+    end
+  end
+  return map
+end
+
 local function build_agents_lines(width, now_ts)
   local icons = config.get().icons
+  local vis = visible_session_map()
   local lines = {}
   local meta = {}
   local extmarks = {}
@@ -166,7 +206,7 @@ local function build_agents_lines(width, now_ts)
 
   local matched_agents = {}
   for _, sess in pairs(store.state.sessions) do
-    if providers.is_agent(sess.provider) and sess.status ~= "stopped" then
+    if providers.is_session_agent(sess) and sess.status ~= "stopped" then
       table.insert(matched_agents, sess)
     end
   end
@@ -290,7 +330,7 @@ local function build_agents_lines(width, now_ts)
 
       if not collapsed then
         for _, sess in ipairs(items) do
-          local pmeta = providers.provider_meta(sess.provider)
+          local pmeta = providers.provider_meta(providers.effective_provider(sess))
           local sp = store.get_space(sess.space_id)
           local sp_name = sp and sp.name or "?"
           local ref_ts = sess.needs_you_since or sess.done_since or sess.updated_at or sess.created_at
@@ -299,10 +339,15 @@ local function build_agents_lines(width, now_ts)
           local right_txt = string.format("%s %s", age, glyph)
           local max_left = math.max(8, width - vim.fn.strdisplaywidth(right_txt) - 6)
           local title = M.row_title(sess)
+          local vstate = vis[sess.id]
+          local prefix = (vstate == "focused") and "▸ " or ((vstate == "visible") and "· " or "  ")
           local left_raw = string.format("%s %s · %s", pmeta.icon, sp_name, title)
-          local left = "  " .. util.truncate_display(left_raw, max_left)
+          local left = prefix .. util.truncate_display(left_raw, max_left)
           table.insert(lines, left)
           table.insert(meta, { kind = "session", key = "session:" .. sess.id, id = sess.id })
+          if vstate then
+            table.insert(highlights, { line = #lines - 1, col = 0, end_col = #prefix, hl = "WomniVisible" })
+          end
           table.insert(extmarks, {
             line = #lines - 1,
             virt_text = { { right_txt, ghl } },
@@ -328,7 +373,7 @@ end
 function M.space_counts(space_id)
   local counts = { needs_you = 0, working = 0, done = 0, idle = 0, unknown = 0, stopped = 0 }
   for _, sess in ipairs(store.sessions_in_space(space_id)) do
-    if providers.is_agent(sess.provider) then
+    if providers.is_session_agent(sess) then
       local st = sess.status or "unknown"
       if counts[st] ~= nil then
         counts[st] = counts[st] + 1
@@ -357,6 +402,7 @@ end
 
 local function build_spaces_lines(width, now_ts)
   local icons = config.get().icons
+  local vis = visible_session_map()
   local lines = {}
   local meta = {}
   local extmarks = {}
@@ -422,9 +468,9 @@ local function build_spaces_lines(width, now_ts)
     if not sp.collapsed then
       local sessions = store.sessions_in_space(sp.id)
       for _, sess in ipairs(sessions) do
-        local pmeta = providers.provider_meta(sess.provider)
+        local pmeta = providers.provider_meta(providers.effective_provider(sess))
         local glyph, ghl = status_glyph(sess.status)
-        if not providers.is_agent(sess.provider) then
+        if not providers.is_session_agent(sess) then
           glyph = sess.status == "stopped" and (icons.stopped or "■") or "○"
           ghl = "WomniIdle"
         end
@@ -440,10 +486,15 @@ local function build_spaces_lines(width, now_ts)
         local age = util.format_age(sess.updated_at or sess.created_at, now_ts)
         local right_txt = string.format("%s %s", age, glyph)
         local max_left = math.max(8, width - vim.fn.strdisplaywidth(right_txt) - 6)
+        local vstate = vis[sess.id]
+        local prefix = (vstate == "focused") and "  ▸ " or ((vstate == "visible") and "  · " or "    ")
         local left_raw = string.format("%s %s%s", pmeta.icon, title, suffix)
-        local left = "    " .. util.truncate_display(left_raw, max_left)
+        local left = prefix .. util.truncate_display(left_raw, max_left)
         table.insert(lines, left)
         table.insert(meta, { kind = "session", key = "session:" .. sess.id, id = sess.id })
+        if vstate then
+          table.insert(highlights, { line = #lines - 1, col = 0, end_col = #prefix, hl = "WomniVisible" })
+        end
         table.insert(extmarks, {
           line = #lines - 1,
           virt_text = { { right_txt, ghl } },
@@ -581,6 +632,20 @@ local function setup_keymaps(buf)
     local row = vim.api.nvim_win_get_cursor(win)[1]
     M.activate_line(win, row, nil)
   end, "Open selected item")
+
+  map("v", function()
+    local item = M.current_item()
+    if item and item.kind == "session" and callbacks.open_session then
+      callbacks.open_session(item.id, { force_split = true, split_cmd = "rightbelow vsplit" })
+    end
+  end, "Open session in vertical split")
+
+  map("s", function()
+    local item = M.current_item()
+    if item and item.kind == "session" and callbacks.open_session then
+      callbacks.open_session(item.id, { force_split = true, split_cmd = "rightbelow split" })
+    end
+  end, "Open session in horizontal split")
 
   local function toggle_fold()
     local item = M.current_item()

@@ -14,6 +14,8 @@ function M.defaults()
   local home = vim.env.HOME or ""
   return {
     default_view = "agents",
+    open_mode = "reuse",
+    pane_right_click = true,
     sidebar_width = 36,
     click_to_open = true,
     poll_ms = 2000,
@@ -97,6 +99,7 @@ function M.setup_highlights()
   set(0, "WomniUnmatchedWarn", { default = true, bold = true, link = "WarningMsg" })
   set(0, "WomniSpaceName", { default = true, bold = true, link = "Title" })
   set(0, "WomniAction", { default = true, bold = true, link = "Special" })
+  set(0, "WomniVisible", { default = true, bold = true, link = "Special" })
   set(0, "WomniDim", { default = true, link = "NonText" })
 end
 

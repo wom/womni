@@ -83,12 +83,23 @@ function M.back()
     target_win = mains[1]
   end
   if target_win and vim.api.nvim_win_is_valid(target_win) then
-    vim.api.nvim_set_current_win(target_win)
     if origin.bufnr and vim.api.nvim_buf_is_valid(origin.bufnr) then
-      local cur_buf = vim.api.nvim_win_get_buf(target_win)
-      if cur_buf ~= origin.bufnr and vim.bo[cur_buf].filetype == "womni_placeholder" then
-        vim.api.nvim_win_set_buf(target_win, origin.bufnr)
+      local cur_tab = vim.api.nvim_get_current_tabpage()
+      local existing = spaces.find_win_with_buf(cur_tab, origin.bufnr)
+      if existing and vim.api.nvim_win_is_valid(existing) then
+        target_win = existing
+      else
+        local cur_buf = vim.api.nvim_win_get_buf(target_win)
+        if cur_buf ~= origin.bufnr
+          and (vim.bo[cur_buf].filetype == "womni_placeholder" or store.get_session_by_bufnr(cur_buf) ~= nil)
+        then
+          vim.api.nvim_win_set_buf(target_win, origin.bufnr)
+        end
       end
+    end
+    vim.api.nvim_set_current_win(target_win)
+    if sp then
+      sp.last_win = target_win
     end
   end
   if origin.is_terminal and origin.was_insert then
@@ -137,8 +148,9 @@ local function ensure_audit_and_poll()
   return first_audit, audit_res
 end
 
-function M.start_provider(provider, cwd)
-  local sp = store.get_active_space()
+function M.start_provider(provider, cwd, opts)
+  opts = opts or {}
+  local sp = opts.space or store.get_active_space()
   if not sp then
     sp = spaces.create_space(vim.fs.basename(cwd or vim.fn.getcwd()), cwd or vim.fn.getcwd())
   end
@@ -149,6 +161,10 @@ function M.start_provider(provider, cwd)
     space = sp,
     provider = provider,
     cwd = cwd,
+    force_split = opts.force_split,
+    split_cmd = opts.split_cmd,
+    target_win = opts.target_win,
+    enter_insert = opts.enter_insert,
   })
   if not sess and err then
     vim.notify("womni: " .. tostring(err), vim.log.levels.ERROR)
@@ -158,16 +174,90 @@ function M.start_provider(provider, cwd)
   return sess, err
 end
 
-function M.open_session(session_id)
+function M.open_session(session_id, opts)
   local sess = store.get_session(session_id)
   if not sess then
     return false
   end
-  local ok, err = terminal.open_session(sess)
+  local ok, err = terminal.open_session(sess, opts)
   if not ok and err then
     vim.notify("womni: " .. tostring(err), vim.log.levels.WARN)
   end
   return ok
+end
+
+function M.toggle_zoom(win)
+  local sp = nil
+  if win and vim.api.nvim_win_is_valid(win) then
+    sp = store.get_space_by_tabpage(vim.api.nvim_win_get_tabpage(win))
+  end
+  sp = sp or store.get_active_space()
+  local ok, msg = spaces.toggle_zoom(sp, win)
+  if not ok then
+    vim.notify("womni: " .. tostring(msg), vim.log.levels.INFO)
+    return false
+  end
+  if sidebar.is_open() then
+    sidebar.render()
+  end
+  return true
+end
+
+function M.close_pane(win)
+  local sp = nil
+  if win and vim.api.nvim_win_is_valid(win) then
+    sp = store.get_space_by_tabpage(vim.api.nvim_win_get_tabpage(win))
+  end
+  sp = sp or store.get_active_space()
+  local ok, msg = spaces.close_pane(sp, win)
+  if not ok then
+    vim.notify("womni: " .. tostring(msg), vim.log.levels.INFO)
+    return false
+  end
+  if sidebar.is_open() then
+    sidebar.render()
+  end
+  return true
+end
+
+function M.paste_to_pane(win)
+  if win and vim.api.nvim_win_is_valid(win) then
+    pcall(vim.api.nvim_set_current_win, win)
+  end
+  local cur_win = vim.api.nvim_get_current_win()
+  if not vim.api.nvim_win_is_valid(cur_win) then
+    return false
+  end
+  local buf = vim.api.nvim_win_get_buf(cur_win)
+  local text = vim.fn.getreg("+")
+  if not text or text == "" then
+    text = vim.fn.getreg('"')
+  end
+  if not text or text == "" then
+    return false
+  end
+  if vim.bo[buf].buftype == "terminal" then
+    local chan = vim.bo[buf].channel
+    if chan and chan > 0 then
+      pcall(vim.api.nvim_chan_send, chan, text)
+    end
+    pcall(vim.cmd, "startinsert")
+  else
+    pcall(vim.api.nvim_put, vim.split(text, "\n", { plain = true }), "c", true, true)
+  end
+  return true
+end
+
+function M.toggle_right_click_passthrough(buf)
+  buf = (buf and vim.api.nvim_buf_is_valid(buf)) and buf or vim.api.nvim_get_current_buf()
+  local next_val = not (vim.b[buf].womni_right_click_passthrough == true)
+  vim.b[buf].womni_right_click_passthrough = next_val
+  if next_val then
+    vim.notify("womni: right-clicks sent to pane (toggle back via <M-a> or sidebar)", vim.log.levels.INFO)
+  else
+    vim.notify("womni: womni pane right-click menu re-enabled", vim.log.levels.INFO)
+  end
+  return next_val
 end
 
 function M.stop_current(session_id)
@@ -537,7 +627,7 @@ function M.session_preview(sess)
   end
   local sp = store.get_space(sess.space_id)
   local sp_name = sp and sp.name or "?"
-  local pmeta = providers.provider_meta(sess.provider)
+  local pmeta = providers.provider_meta(providers.effective_provider(sess))
   local detail = sess.needs_you_reason or sess.label or sess.term_title or ""
   if detail ~= "" then
     return string.format("%s · %s (%s)", sp_name, pmeta.label, detail)

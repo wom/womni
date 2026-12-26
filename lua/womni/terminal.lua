@@ -180,6 +180,7 @@ local function mark_stopped(sess, opts)
     journal.replay_run(old_run_id, { skip_save = true })
   end
   providers.on_session_stopped(sess)
+  sess.active_provider = nil
   sess.bufnr = nil
   sess.job_id = nil
   sess.attached_elsewhere = false
@@ -295,6 +296,21 @@ function M.handle_client_exit(session_id, _exit_code, opts)
   store.notify()
 end
 
+function M.send_scroll_seq(bufnr, seq)
+  if not bufnr or not vim.api.nvim_buf_is_valid(bufnr) then
+    return false
+  end
+  if vim.bo[bufnr].buftype ~= "terminal" then
+    return false
+  end
+  local chan = vim.bo[bufnr].channel
+  if chan and chan > 0 then
+    local ok = pcall(vim.api.nvim_chan_send, chan, seq)
+    return ok
+  end
+  return false
+end
+
 local function attach_into_buffer(sess, opts)
   opts = opts or {}
   local sp = store.get_space(sess.space_id) or store.get_active_space()
@@ -311,8 +327,11 @@ local function attach_into_buffer(sess, opts)
   local win = spaces.open_in_main_area(sp, buf, {
     reuse_placeholder_bufnr = old_placeholder,
     force_split = opts.force_split,
+    split_cmd = opts.split_cmd,
+    target_win = opts.target_win,
   })
 
+  tmux.sync_config()
   local cmd = tmux.attach_cmd(sess.tmux_session)
   local launch = jobstart_fn or default_jobstart
   -- vim.fn.jobstart stringifies vim.NIL as "v:null"; build a clean env with clear_env = true
@@ -342,6 +361,10 @@ local function attach_into_buffer(sess, opts)
   sess.bufnr = buf
   sess.job_id = job_id
   sess.placeholder_bufnr = nil
+  vim.keymap.set("n", "<PageUp>", function() M.send_scroll_seq(buf, "\27[5~") end, { buffer = buf, silent = true, nowait = true, desc = "Scroll tmux pane up" })
+  vim.keymap.set("n", "<PageDown>", function() M.send_scroll_seq(buf, "\27[6~") end, { buffer = buf, silent = true, nowait = true, desc = "Scroll tmux pane down" })
+  vim.keymap.set("n", "<S-PageUp>", function() M.send_scroll_seq(buf, "\27[5;2~") end, { buffer = buf, silent = true, nowait = true, desc = "Scroll tmux pane up" })
+  vim.keymap.set("n", "<S-PageDown>", function() M.send_scroll_seq(buf, "\27[6;2~") end, { buffer = buf, silent = true, nowait = true, desc = "Scroll tmux pane down" })
   if old_placeholder and vim.api.nvim_buf_is_valid(old_placeholder) then
     pcall(vim.api.nvim_buf_delete, old_placeholder, { force = true })
   end
@@ -416,6 +439,8 @@ function M.start_session(opts)
 
   local _, attach_err = attach_into_buffer(sess, {
     force_split = opts.force_split,
+    split_cmd = opts.split_cmd,
+    target_win = opts.target_win,
     enter_insert = opts.enter_insert,
   })
   if attach_err then
@@ -645,11 +670,23 @@ function M.open_scrollback(sess)
     end
   end, { buffer = buf, silent = true, nowait = true })
   local sp = store.get_active_space()
+  local win
   if sp then
-    spaces.open_in_main_area(sp, buf, { force_split = true })
+    win = spaces.open_in_main_area(sp, buf, { force_split = true })
   else
     vim.cmd("split")
-    vim.api.nvim_win_set_buf(vim.api.nvim_get_current_win(), buf)
+    win = vim.api.nvim_get_current_win()
+    vim.api.nvim_win_set_buf(win, buf)
+  end
+  if win and vim.api.nvim_win_is_valid(win) then
+    local target_row = #lines
+    for i = #lines, 1, -1 do
+      if lines[i] ~= "" then
+        target_row = i
+        break
+      end
+    end
+    pcall(vim.api.nvim_win_set_cursor, win, { target_row, 0 })
   end
   return buf, nil
 end

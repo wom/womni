@@ -161,7 +161,10 @@ end
 local function list_with_status(target_status, ts_field)
   local candidates = {}
   for _, sess in ipairs(store.all_sessions()) do
-    if sess.provider ~= "shell" and sess.status == target_status then
+    local eff = (sess.provider == "shell" and type(sess.active_provider) == "string" and sess.active_provider ~= "")
+      and sess.active_provider
+      or sess.provider
+    if eff ~= "shell" and sess.status == target_status then
       table.insert(candidates, sess)
     end
   end

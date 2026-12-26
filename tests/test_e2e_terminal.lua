@@ -25,6 +25,10 @@ H.test("real term=true terminal buffers work across Space switching and hidden r
   local s1 = terminal.start_session({ space = sp1, provider = "shell" })
   local orig_buf = s1.bufnr
   H.assert_true(vim.bo[orig_buf].buftype == "terminal", "real terminal buffer created")
+  H.assert_true(terminal.send_scroll_seq(orig_buf, "\27[5~"), "send_scroll_seq succeeds on real terminal buffer")
+  local scratch_buf = vim.api.nvim_create_buf(false, true)
+  H.assert_false(terminal.send_scroll_seq(scratch_buf, "\27[5~"), "send_scroll_seq returns false on non-terminal buffer")
+  pcall(vim.api.nvim_buf_delete, scratch_buf, { force = true })
 
   spaces.switch_space(sp2.id)
   H.assert_true(vim.api.nvim_buf_is_valid(orig_buf), "background terminal buffer stays alive")
@@ -274,6 +278,25 @@ H.test("Copilot multi-request pending_requests stays Needs you until all complet
   util.atomic_write_file(p, cur .. vim.json.encode({ type = "permission.completed", ts = 300, data = { requestId = "req-2" } }) .. "\n")
   copilot.poll_events(sess)
   H.assert_eq(sess.status, "working", "moves to working once all pending requests complete")
+
+  -- Intermediate assistant.turn_end must NOT prematurely mark session done
+  local status = require("womni.status")
+  status.set_ui_focused(false)
+  cur = util.read_file(p)
+  util.atomic_write_file(p, cur .. vim.json.encode({ type = "assistant.turn_end", ts = 310 }) .. "\n")
+  copilot.poll_events(sess)
+  H.assert_eq(sess.status, "working", "assistant.turn_end does not prematurely mark done")
+
+  -- session.task_complete marks done
+  cur = util.read_file(p)
+  util.atomic_write_file(p, cur .. vim.json.encode({ type = "session.task_complete", ts = 320 }) .. "\n")
+  copilot.poll_events(sess)
+  H.assert_eq(sess.status, "done", "session.task_complete marks done")
+  -- Stop hook also marks done from working
+  sess.status = "working"
+  require("womni.providers").apply_event(sess, { event = "Stop", run_id = sess.run_id, ts = 330 })
+  H.assert_eq(sess.status, "done", "Stop hook marks done")
+  status.set_ui_focused(true)
 end)
 
 H.test("agy USER_CANCELED Stop transitions to idle instead of done", function()
