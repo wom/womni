@@ -8,6 +8,11 @@ local sidebar_win_fn = nil
 local triage_origin = nil
 local triage_active_target = nil
 local ack_suppressed = 0
+local transition_listener = nil
+
+function M.set_transition_listener(fn)
+  transition_listener = fn
+end
 
 function M.set_sidebar_win_fn(fn)
   sidebar_win_fn = fn
@@ -125,6 +130,10 @@ function M.transition(sess, new_status, opts)
     sess.pre_title_status = nil
     sess.working_since = nil
     sess.done_since = nil
+  end
+
+  if prev ~= target and not opts.silent and transition_listener then
+    pcall(transition_listener, sess, prev, target, opts)
   end
 
   return prev ~= target

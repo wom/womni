@@ -1,4 +1,5 @@
 local config = require("womni.config")
+local git = require("womni.git")
 local providers = require("womni.providers")
 local store = require("womni.store")
 local util = require("womni.util")
@@ -441,11 +442,45 @@ local function build_spaces_lines(width, now_ts)
     return lines, meta, extmarks, highlights
   end
 
+  local ordered = {}
+  local children_by_parent = {}
+  local space_ids = {}
   for _, sp in ipairs(store.state.spaces) do
+    space_ids[sp.id] = true
+  end
+  for _, sp in ipairs(store.state.spaces) do
+    if sp.parent_space_id and space_ids[sp.parent_space_id] and sp.parent_space_id ~= sp.id then
+      children_by_parent[sp.parent_space_id] = children_by_parent[sp.parent_space_id] or {}
+      table.insert(children_by_parent[sp.parent_space_id], sp)
+    end
+  end
+  for _, sp in ipairs(store.state.spaces) do
+    if not (sp.parent_space_id and space_ids[sp.parent_space_id] and sp.parent_space_id ~= sp.id) then
+      table.insert(ordered, { space = sp, is_child = false })
+      for _, child in ipairs(children_by_parent[sp.id] or {}) do
+        table.insert(ordered, { space = child, is_child = true })
+      end
+    end
+  end
+
+  git.refresh_spaces(function()
+    if is_open then
+      M.render()
+    end
+  end)
+
+  for _, entry in ipairs(ordered) do
+    local sp = entry.space
+    local is_child = entry.is_child
+    local indent = is_child and "  └ " or ""
     local arrow = sp.collapsed and (icons.collapsed or "▸") or (icons.expanded or "▾")
     local counts = M.space_counts(sp.id)
     local summary = format_space_summary(counts)
-    local line_raw = string.format("%s %s", arrow, sp.name)
+    local git_badge = git.format_badge(git.get_status(sp.dir))
+    local line_raw = string.format("%s%s %s", indent, arrow, sp.name)
+    if git_badge ~= "" then
+      line_raw = line_raw .. " " .. git_badge
+    end
     if summary ~= "" then
       line_raw = line_raw .. " · " .. summary
     end
@@ -456,8 +491,9 @@ local function build_spaces_lines(width, now_ts)
       hl = "WomniNeedsYou"
     end
     local add_start = math.max(4, width - 2)
+    local arrow_end_col = is_child and 6 or 2
     table.insert(lines, line)
-    table.insert(meta, { kind = "space", key = "space:" .. sp.id, id = sp.id, add_cols = { add_start, width } })
+    table.insert(meta, { kind = "space", key = "space:" .. sp.id, id = sp.id, add_cols = { add_start, width }, arrow_end_col = arrow_end_col })
     table.insert(highlights, { line = #lines - 1, col = 0, end_col = #line, hl = hl })
     table.insert(extmarks, {
       line = #lines - 1,
@@ -485,9 +521,10 @@ local function build_spaces_lines(width, now_ts)
         end
         local age = util.format_age(sess.updated_at or sess.created_at, now_ts)
         local right_txt = string.format("%s %s", age, glyph)
-        local max_left = math.max(8, width - vim.fn.strdisplaywidth(right_txt) - 6)
+        local max_left = math.max(8, width - vim.fn.strdisplaywidth(right_txt) - 6 - (is_child and 2 or 0))
         local vstate = vis[sess.id]
-        local prefix = (vstate == "focused") and "  ▸ " or ((vstate == "visible") and "  · " or "    ")
+        local base_pad = is_child and "    " or "  "
+        local prefix = (vstate == "focused") and (base_pad .. "▸ ") or ((vstate == "visible") and (base_pad .. "· ") or (base_pad .. "  "))
         local left_raw = string.format("%s %s%s", pmeta.icon, title, suffix)
         local left = prefix .. util.truncate_display(left_raw, max_left)
         table.insert(lines, left)
@@ -587,7 +624,7 @@ function M.activate_line(win, line, col, opts)
     callbacks.open_session(item.id)
     return true
   elseif item.kind == "space" then
-    if col and col <= 2 then
+    if col and col <= (item.arrow_end_col or 2) then
       local sp = store.get_space(item.id)
       if sp then
         sp.collapsed = not sp.collapsed
@@ -717,6 +754,12 @@ local function setup_keymaps(buf)
       callbacks.open_menu()
     end
   end, "Open womni menu")
+
+  map("g", function()
+    if callbacks.open_goto then
+      callbacks.open_goto()
+    end
+  end, "Goto Space or session")
 
   map("r", function()
     if callbacks.open_review then

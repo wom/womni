@@ -799,4 +799,84 @@ H.test("hook-status check surfaces [H] Setup hooks on splash/popup only for inst
   end
 end)
 
+H.test("git branch/status badge, worktree create/group/open/delete, and fuzzy Goto picker", function()
+  local env10 = H.new_temp_env()
+  H.setup_fresh_womni(env10)
+  local git = require("womni.git")
+  local util = require("womni.util")
+
+  -- Initialize a real temporary git repository in env10.space_a
+  local function g(cmd)
+    local r = vim.system(cmd, { text = true }):wait()
+    H.assert_eq(r.code, 0, table.concat(cmd, " ") .. " failed: " .. tostring(r.stderr))
+    return r
+  end
+  g({ "git", "-C", env10.space_a, "init", "-b", "main" })
+  g({ "git", "-C", env10.space_a, "config", "user.name", "Test" })
+  g({ "git", "-C", env10.space_a, "config", "user.email", "test@example.com" })
+  util.atomic_write_file(vim.fs.joinpath(env10.space_a, "README.md"), "hello\n")
+  g({ "git", "-C", env10.space_a, "add", "README.md" })
+  g({ "git", "-C", env10.space_a, "commit", "-m", "init" })
+
+  -- Mark dirty and verify parse_status_v2 + format_badge + async refresh
+  local parsed = git.parse_status_v2("# branch.head feat/test\n# branch.ab +2 -1\n1 .M N... 100644 100644 100644 a b file.lua\n")
+  H.assert_eq(git.format_badge(parsed), "(feat/test ↑2 ↓1 *)", "formatted git badge with ahead/behind/dirty")
+
+  util.atomic_write_file(vim.fs.joinpath(env10.space_a, "dirty.txt"), "x\n")
+  local sp = spaces.create_space("repo", env10.space_a)
+  local refreshed = false
+  git.refresh_async(sp.dir, { force = true }, function() refreshed = true end)
+  H.assert_true(vim.wait(3000, function() return refreshed end, 20), "async git status completed")
+  local st = git.get_status(sp.dir)
+  H.assert_true(st ~= nil and st.is_repo and st.branch == "main" and st.dirty, "dirty main branch detected")
+
+  -- Create real git worktree as a grouped child Space
+  local wt_sp, wt_err = actions.new_worktree(sp.id, "feat/wt")
+  H.assert_true(wt_sp ~= nil, "new_worktree succeeded: " .. tostring(wt_err))
+  H.assert_true(wt_sp.is_worktree and wt_sp.parent_space_id == sp.id, "child worktree metadata set")
+  H.assert_true(git.branch_exists(sp.dir, "feat/wt"), "git branch created")
+
+  -- Sidebar Spaces view shows git badge on parent and grouped child row with └
+  store.state.sidebar_view = "spaces"
+  sidebar.open()
+  sidebar.render()
+  local sb_txt = table.concat(vim.api.nvim_buf_get_lines(sidebar.get_bufnr(), 0, -1, false), "\n")
+  H.assert_contains(sb_txt, "repo (main *)", "parent Space shows git branch + dirty badge")
+  H.assert_contains(sb_txt, "└ ▾ feat-wt", "child worktree grouped under parent with └")
+
+  -- Space right-click context menu exposes worktree options on git Spaces
+  menu.open_context({ kind = "space", id = wt_sp.id })
+  local wctx = table.concat(vim.api.nvim_buf_get_lines(vim.api.nvim_get_current_buf(), 0, -1, false), "\n")
+  H.assert_contains(wctx, "[w] New worktree...", "git Space menu shows New worktree")
+  H.assert_contains(wctx, "[W] Open worktree...", "git Space menu shows Open worktree")
+  H.assert_contains(wctx, "[K] Delete worktree checkout...", "worktree Space menu shows Delete worktree checkout")
+  menu.close()
+
+  -- Fuzzy Goto picker orders needs_you first and jumps to chosen session/Space
+  local s_idle = terminal.start_session({ space = sp, provider = "codex" })
+  local s_need = terminal.start_session({ space = wt_sp, provider = "copilot" })
+  s_idle.status = "idle"
+  s_need.status = "needs_you"
+  s_need.needs_you_reason = "approve bash"
+  local seen_items = nil
+  local orig_select = vim.ui.select
+  vim.ui.select = function(items, _opts, cb)
+    seen_items = items
+    cb(items[1])
+  end
+  H.assert_true(actions.goto_picker(), "goto_picker opened")
+  vim.ui.select = orig_select
+  H.assert_true(seen_items ~= nil and #seen_items >= 4, "goto listed sessions and Spaces")
+  H.assert_eq(seen_items[1].kind, "session", "first goto item is a session")
+  H.assert_eq(seen_items[1].id, s_need.id, "needs_you session sorted first")
+  H.assert_eq(vim.api.nvim_get_current_buf(), s_need.bufnr, "goto jumped to selected session")
+
+  -- Deleting worktree checkout removes directory and Space while preserving git branch
+  local wt_dir = wt_sp.dir
+  H.assert_true(actions.delete_worktree_checkout(wt_sp.id, { force = true }), "delete_worktree_checkout succeeded")
+  H.assert_eq(store.get_space(wt_sp.id), nil, "worktree Space removed")
+  H.assert_false(util.dir_exists(wt_dir), "worktree directory removed")
+  H.assert_true(git.branch_exists(sp.dir, "feat/wt"), "git branch preserved after deleting checkout")
+end)
+
 H.summary("test_spaces_sidebar")

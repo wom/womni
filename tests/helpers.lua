@@ -426,6 +426,8 @@ function M.setup_fresh_womni(env)
   providers.stop_all_watches()
   sidebar.reset()
   require("womni.splash").reset()
+  require("womni.git").reset()
+  require("womni.notify").reset()
   status.reset()
   store.reset()
 
@@ -448,6 +450,8 @@ function M.setup_fresh_womni(env)
       agy_path = env.agy_hooks,
     },
     auto_open_on_empty = false,
+    window_title = false,
+    worktree_dir = vim.fs.joinpath(env.base, "worktrees"),
     poll_ms = 0,
   })
 

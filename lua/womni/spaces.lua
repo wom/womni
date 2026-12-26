@@ -526,7 +526,8 @@ function M.ensure_tabpage(space, opts)
   return tab, created
 end
 
-function M.create_space(name, dir)
+function M.create_space(name, dir, opts)
+  opts = opts or {}
   local clean_dir = util.normalize_dir(dir)
   if not util.dir_exists(clean_dir) then
     local msg = "directory does not exist: " .. clean_dir
@@ -543,6 +544,8 @@ function M.create_space(name, dir)
   local space = store.add_space({
     name = final_name,
     dir = clean_dir,
+    parent_space_id = opts.parent_space_id,
+    is_worktree = opts.is_worktree == true,
   })
   M.ensure_tabpage(space, { reuse_current = reuse })
   store.state.active_space_id = space.id

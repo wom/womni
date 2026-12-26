@@ -1,4 +1,5 @@
 local actions = require("womni.actions")
+local git = require("womni.git")
 local providers = require("womni.providers")
 local sidebar = require("womni.sidebar")
 local spaces = require("womni.spaces")
@@ -82,6 +83,8 @@ function M.open(pre_menu_override)
   bindings["d"] = function() actions.next_done({ origin_override = pre_menu }) end
   table.insert(lines, string.format("  [b] Back               %s", origin_preview))
   bindings["b"] = function() actions.back() end
+  table.insert(lines, "  [g] Goto Space / session")
+  bindings["g"] = function() actions.goto_picker() end
 
   table.insert(lines, "")
   table.insert(lines, "Spaces")
@@ -256,10 +259,18 @@ function M.open_context(item, opts)
         actions.select_space(sp.id)
         actions.start_provider("shell")
       end },
-      { sep = true },
-      { key = "X", label = "Delete space", fn = function() actions.delete_space(sp.id) end },
-      { key = "m", label = "Main menu", fn = function() M.open() end },
     }
+    if git.is_git_repo(sp.dir) then
+      table.insert(entries, { sep = true })
+      table.insert(entries, { key = "w", label = "New worktree...", fn = function() actions.new_worktree(sp.id) end })
+      table.insert(entries, { key = "W", label = "Open worktree...", fn = function() actions.open_worktree(sp.id) end })
+    end
+    table.insert(entries, { sep = true })
+    table.insert(entries, { key = "X", label = "Delete space", fn = function() actions.delete_space(sp.id) end })
+    if sp.is_worktree then
+      table.insert(entries, { key = "K", label = "Delete worktree checkout...", fn = function() actions.delete_worktree_checkout(sp.id) end })
+    end
+    table.insert(entries, { key = "m", label = "Main menu", fn = function() M.open() end })
   elseif item.kind == "session" then
     local sess = store.get_session(item.id)
     if not sess then

@@ -1,28 +1,172 @@
 # womni
 
-Standalone Neovim Lua plugin for managing concurrent **Codex**, **Copilot**, and **`agy`** CLI agent sessions (plus ordinary shells) in Neovim terminals backed by a dedicated tmux server.
+Standalone Neovim Lua plugin for managing concurrent **Codex**, **GitHub Copilot**, and **`agy`** CLI agent sessions (plus ordinary shells) in Neovim terminals backed by a dedicated private tmux server.
+
+## Features
+
+- **Spaces & Git Worktrees:** Neovim tabpages with per-Space `:tcd`, async git branch/status badges (`branch ↑N ↓M *`), and grouped child git worktree Spaces (`:WomniWorktree`).
+- **Persistent Private tmux Backend:** Sessions run on a dedicated `-L womni` tmux server — survive Neovim restarts without touching your personal tmux sessions.
+- **Agents & Spaces Sidebar:** Toggle between triage-sorted **Agents** view and repo-grouped **Spaces** view. Swap-in-place pane switching (`open_mode = "reuse"`) protects open code buffers, with explicit vertical/horizontal splits (`v`/`s` or right-click) when you want them.
+- **Fast Triage & Notifications:** `<M-a>` popup menu (Normal & Terminal mode), `:WomniNextInput` / `:WomniNextDone` / `:WomniBack`, `:WomniGoto` fuzzy jumper, live terminal tab/window title attention counts, and focus-aware notifications (`vim.notify` when focused, `OSC 9` + optional bell when unfocused) only on terminal-until-user-interaction transitions (`Needs you` when not actively viewed, and `Done`).
+- **Native Terminal Ergonomics:** Mouse wheel and `PageUp`/`PageDown` scrolling via tmux copy-mode, `:WomniScrollback` scratch buffer, and a right-click pane context menu (Split / Zoom / Paste / Scrollback / Close + per-pane right-click passthrough toggle).
+- **First-Class Agent Tracking:** Hooks and native tracking for **Codex**, **GitHub Copilot CLI** (`--session-id`, live `events.jsonl` tailing even with hooks disabled, `:WomniCopilotResume`, `$COPILOT_HOME`), and **`agy`**, plus automatic promotion and tracking when launching an agent inside an ordinary `Shell` pane.
 
 ## Requirements
 
+**Required**
 - Neovim >= 0.11
 - `tmux` >= 3.3
-- `python3` (for `bin/womni-report`)
+- `python3` (for the bundled `bin/womni-report` hook reporter)
 
-## Setup
+**Optional**
+- `git` (for Space branch/status badges and worktrees)
+- A Nerd Font (for default icons; customizable via `providers.<name>.icon` and `icons`)
+- Any agent CLIs you use (`codex`, `copilot`, `agy`) — plain shells work out of the box
+
+> **Outer tmux tip:** If you run Neovim inside an outer tmux session, add `set -g focus-events on` to your outer tmux config so unfocused notifications and `Done` clearing work reliably (`:checkhealth womni` checks this).
+
+## Installation
+
+Using [`lazy.nvim`](https://github.com/folke/lazy.nvim):
+
+```lua
+{
+  "wom/womni",
+  -- Optional: setup() is only needed to override defaults
+  opts = {
+    -- default_view = "agents",
+    -- menu_key = "<M-a>",
+  },
+}
+```
+
+`plugin/womni.lua` auto-bootstraps quietly with defaults (it opens no windows and mutates no files on startup). Calling `require("womni").setup({ ... })` is only required when customizing options.
+
+## Quick Start
+
+1. Run `:Womni` to open the sidebar (shows a dismissible welcome popup on first open).
+2. Run `:WomniSetupHooks` once to idempotently register `womni` hook entries alongside any existing hooks.
+3. Run `:checkhealth womni` to verify `tmux`, `python3`, `focus-events`, installed CLIs, and hook registration.
+4. Press `a` or `+` in the sidebar (or click `[+]`, or press `<M-a>`) to start an agent or shell.
+
+## Keybindings & Mouse
+
+### Global
+
+| Key | Mode | Action |
+| --- | --- | --- |
+| `<M-a>` | Normal, Terminal | Open the floating Womni popup menu (configurable via `menu_key`) |
+
+### Sidebar
+
+| Key | Action |
+| --- | --- |
+| `<CR>` | Open, focus, or toggle the selected item |
+| `v` | Open session in a vertical split |
+| `s` | Open session in a horizontal split |
+| `<Tab>` | Toggle between **Agents** and **Spaces** views |
+| `<Space>` / `za` | Fold or unfold the selected group |
+| `a` / `+` | New session or Space |
+| `N` | New Space |
+| `g` | Fuzzy-jump to any Space or session |
+| `m` | Open the Womni popup menu |
+| `r` | Review detached background sessions |
+| `R` | Rename the selected Space or session |
+| `x` | Stop the selected session |
+| `X` | Delete the selected Space |
+| `f` | Forget a stopped session entry |
+| `q` | Close the sidebar |
+
+### Mouse & Panes
+
+- **Sidebar:** Left-click a row to switch or open (click the arrow to fold, or `[+]` to add). Right-click a Space or session row for its context menu (including worktree actions on Spaces).
+- **Main panes:** Right-click opens the pane context menu (Rename, Split right/down, Zoom/Unzoom, Paste, Scrollback, `Send right-clicks to pane` per-buffer passthrough toggle, Close pane, Stop/Forget). Re-enable right-click interception anytime via `<M-a> P`.
+- **Scrolling:** Mouse wheel and `PageUp`/`PageDown` (or `S-PageUp`/`S-PageDown`) scroll tmux history natively in-place. Press `Esc` or scroll back to the bottom to return to live input. `:WomniScrollback` opens full scrollback in a Neovim scratch buffer.
+
+## Providers, Status & Safety
+
+| Icon | Meaning |
+| --- | --- |
+| `!` | Needs you (waiting for input or permission) |
+| `⠋` | Working |
+| `✓` | Done (unread completion) |
+| `○` | Idle |
+| `?` | Unknown |
+| `■` | Stopped |
+
+- **Codex:** Hook config at `~/.codex/hooks.json`.
+- **Copilot:** Hook config at `$COPILOT_HOME/hooks/womni.json` (or `~/.copilot/hooks/womni.json`). Uses a deterministic `--session-id`, live `events.jsonl` tailing (works even with hooks disabled), and `:WomniCopilotResume` to browse and resume saved sessions.
+- **`agy`:** Hook config at `~/.gemini/config/hooks.json` (under `"womni"`).
+- **Shell:** Ordinary interactive shell; launching `codex`, `copilot`, or `agy` inside it automatically promotes live status tracking and reverts on exit.
+
+### Safety & Privacy
+
+- Uses a dedicated private tmux socket (`-L womni`) and never touches your personal tmux server or sessions.
+- Never modifies hook configs on startup — hooks are written only when you run `:WomniSetupHooks`, preserving existing user hook entries.
+- `bin/womni-report` only records event names and minimal IDs/tool names — never prompt text or tool payloads.
+
+## Configuration
 
 ```lua
 require("womni").setup({
   default_view = "agents",      -- "agents" | "spaces"
   open_mode = "reuse",          -- "reuse" | "vsplit"
   pane_right_click = true,      -- right-click main panes for split/zoom/close menu
+  click_to_open = true,         -- left/right-click support in the sidebar
   sidebar_width = 36,
   menu_key = "<M-a>",           -- global chord in Normal & Terminal mode
   tmux_socket = "womni",        -- private tmux server socket name
-  auto_open_on_empty = false,   -- opt-in startup audit on empty `nvim`
+  window_title = true,          -- update terminal tab/window title with attention counts
+  worktree_dir = vim.fs.joinpath(vim.fn.stdpath("data"), "womni", "worktrees"),
+  notifications = {
+    enabled = true,
+    when_focused = "notify",    -- "notify" | "off"
+    when_unfocused = "osc9",    -- "osc9" | "off"
+    bell = false,
+  },
+  auto_open_on_empty = false,   -- on empty `nvim`: audit, open sidebar, and show one-time welcome popup
 })
 ```
 
-Run `:WomniSetupHooks` once to idempotently install `womni` hook entries alongside existing hooks for Codex (`~/.codex/hooks.json`), Copilot (`~/.copilot/hooks/womni.json`), and `agy` (`~/.gemini/config/hooks.json` under `"womni"`). Run `:checkhealth womni` to verify dependencies and hook registration.
+<details>
+<summary>Advanced options (paths, polling, custom providers &amp; icons)</summary>
+
+Defaults from `lua/womni/config.lua`:
+
+```lua
+require("womni").setup({
+  poll_ms = 2000,
+  tmux_bin = "tmux",
+  state_dir = vim.fs.joinpath(vim.fn.stdpath("state"), "womni"),
+  journal_dir = nil, -- defaults to <state_dir>/journal
+  copilot_state_dir = vim.fs.joinpath(copilot_home, "session-state"), -- $COPILOT_HOME or ~/.copilot
+  reporter_path = nil, -- defaults to bundled bin/womni-report
+  hooks = {
+    codex_path = vim.fs.joinpath(vim.env.HOME or "", ".codex", "hooks.json"),
+    copilot_path = vim.fs.joinpath(copilot_home, "hooks", "womni.json"),
+    agy_path = vim.fs.joinpath(vim.env.HOME or "", ".gemini", "config", "hooks.json"),
+  },
+  providers = {
+    codex = { cmd = { "codex" }, icon = "󰧑", label = "Codex" },
+    copilot = { cmd = { "copilot" }, icon = "", label = "Copilot" },
+    agy = { cmd = { "agy" }, icon = "󱚥", label = "agy" },
+    shell = { cmd = nil, icon = "", label = "Shell" },
+  },
+  icons = {
+    needs_you = "!",
+    done = "✓",
+    idle = "○",
+    unknown = "?",
+    stopped = "■",
+    warn = "⚠",
+    expanded = "▾",
+    collapsed = "▸",
+    spinner = { "⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏" },
+  },
+})
+```
+
+</details>
 
 ## Commands
 
@@ -37,11 +181,15 @@ Run `:WomniSetupHooks` once to idempotently install `womni` hook entries alongsi
 | `:WomniBack` | Return to the pre-triage Space and exact pane |
 | `:WomniScrollback` | Open the active tmux session's scrollback in a scratch buffer |
 | `:WomniZoom` | Toggle zoom on the active pane in the current Space |
-| `:WomniSplash` | Show the womni splash screen in the active pane |
+| `:WomniSplash` | Open the dismissible womni welcome popup |
 | `:WomniCopilotResume` | Browse and resume a saved GitHub Copilot CLI session |
+| `:WomniGoto` | Fuzzy-jump to any Space or session across all Spaces |
+| `:WomniWorktree [branch]` | Create and open a git worktree as a child Space |
 | `:WomniReview` | Audit and review detached background sessions (on-demand) |
 | `:WomniSetupHooks` | Idempotently install/update hook entries |
 | `:WomniSpace [name] [dir]` | Create or switch to a Space |
+| `:WomniRenameSpace [name]` | Rename the active Space |
+| `:WomniSpaceDir [dir]` | Change the active Space's directory |
 | `:WomniDeleteSpace[!] [name]` | Delete a Space (stops its sessions after confirmation; `!` skips prompt) |
 | `:WomniStop` | Stop the active session (retains saved entry) |
 | `:WomniForget` | Forget a stopped session entry |

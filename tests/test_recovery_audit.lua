@@ -59,7 +59,7 @@ H.test("weekend detach/reconnect preserves process, unread Done, pending Needs y
             s.opts["@womni_owner"] or "", s.opts["@womni_session_id"] or "",
             s.opts["@womni_space_id"] or "", s.opts["@womni_run_id"] or "",
             s.opts["@womni_provider"] or "", s.opts["@womni_cwd"] or "",
-            s.pane_current_path, (s.pane_title or ""):gsub("\t", " "),
+            s.pane_current_path, ((s.pane_title or ""):gsub("\t", " ")),
           }, sep))
         end
         return { code = 0, stdout = table.concat(lines, "\n") .. "\n", stderr = "" }

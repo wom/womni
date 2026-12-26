@@ -627,4 +627,69 @@ H.test("shell-hosted agent promotes active_provider, tracks triage/sidebar, reve
   H.assert_eq(list[1].pane_title, "Implement 30s Wait - GitHub Copilot", "pane_title preserves 't' and replaces tab")
 end)
 
+H.test("notifications fire on needs_you/done transitions and window title follows attention priority", function()
+  local config = require("womni.config")
+  local notify = require("womni.notify")
+  local env_n = H.new_temp_env()
+  H.setup_fresh_womni(env_n)
+  config.get().window_title = true
+  config.get().notifications = {
+    enabled = true,
+    when_focused = "notify",
+    when_unfocused = "osc9",
+    bell = false,
+  }
+
+  local toasts = {}
+  local oscs = {}
+  notify.set_notify_fn(function(msg, level)
+    table.insert(toasts, { msg = msg, level = level })
+  end)
+  notify.set_ui_send_fn(function(seq)
+    table.insert(oscs, seq)
+  end)
+
+  local sp1 = spaces.create_space("sp-alpha", env_n.space_a)
+  local sp2 = spaces.create_space("sp-beta", env_n.space_b)
+  local s1 = terminal.start_session({ space = sp1, provider = "codex" })
+  local s2 = terminal.start_session({ space = sp2, provider = "copilot" })
+  spaces.switch_space(sp1.id)
+  vim.api.nvim_set_current_win(spaces.find_win_with_buf(sp1.tabpage, s1.bufnr))
+
+  -- Idle/working transitions must NOT notify
+  status.set_ui_focused(true)
+  status.transition(s2, "working", { ts = 10 })
+  H.assert_eq(#toasts, 0, "no toast on working")
+  H.assert_eq(#oscs, 0, "no osc9 on working")
+  H.assert_eq(notify.update_window_title(), "womni · sp-alpha (1 working)", "working window title")
+
+  -- Actively viewed needs_you pane does NOT emit notification
+  status.transition(s1, "needs_you", { ts = 11, reason = "approve" })
+  H.assert_eq(#toasts, 0, "no toast when user is actively viewing needs_you pane")
+  status.transition(s1, "idle", { ts = 12 })
+
+  -- Background needs_you while focused emits vim.notify toast
+  status.transition(s2, "needs_you", { ts = 13, reason = "approve shell" })
+  H.assert_eq(#toasts, 1, "toast emitted for background needs_you")
+  H.assert_contains(toasts[1].msg, "sp-beta")
+  H.assert_contains(toasts[1].msg, "needs you")
+  H.assert_eq(notify.update_window_title(), "! 1 needs you · womni", "needs_you takes top title priority")
+
+  -- Unfocused done emits OSC 9 sequence
+  status.set_ui_focused(false)
+  status.transition(s2, "working", { ts = 14 })
+  status.transition(s2, "done", { ts = 15 })
+  H.assert_eq(#oscs, 1, "OSC 9 emitted when unfocused and turn finishes")
+  H.assert_contains(oscs[1], "\27]9;")
+  H.assert_contains(oscs[1], "done")
+  H.assert_eq(notify.update_window_title(), "✓ 1 done · womni", "done title priority when no needs_you")
+
+  -- Clear back to idle -> plain space title
+  status.transition(s2, "idle", { ts = 16 })
+  H.assert_eq(notify.update_window_title(), "womni · sp-alpha", "plain active space title when all idle")
+
+  notify.set_notify_fn(nil)
+  notify.set_ui_send_fn(nil)
+end)
+
 H.summary("test_status_triage")

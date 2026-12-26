@@ -123,6 +123,9 @@ local function setup_keymaps(buf)
   map("H", function()
     if callbacks.setup_hooks then callbacks.setup_hooks() end
   end, "Setup/update womni hooks")
+  map("g", function()
+    if callbacks.open_goto then callbacks.open_goto() end
+  end, "Goto Space or session")
 end
 
 function M.create_buf()
@@ -290,7 +293,7 @@ local function build_blocks(sp, opts)
   table.insert(blocks, { text = "", kind = "blank" })
   table.insert(blocks, { text = "[c] Codex   [p] Copilot   [a] agy", kind = "keys" })
   table.insert(blocks, { text = "[t] Shell   [n] Next input   [r] Review", kind = "keys" })
-  table.insert(blocks, { text = string.format("[N] New space   [m] Menu (%s)", menu_key), kind = "keys" })
+  table.insert(blocks, { text = string.format("[g] Goto   [N] New space   [m] Menu (%s)", menu_key), kind = "keys" })
   if opts.is_popup then
     table.insert(blocks, { text = "", kind = "blank" })
     table.insert(blocks, { text = "[Esc / Space / Enter / Click] Dismiss", kind = "dismiss" })
@@ -461,6 +464,7 @@ function M.open_popup(opts)
   bind_action("N", function() if callbacks.new_space then callbacks.new_space() end end, "New Space")
   bind_action("m", function() if callbacks.open_menu then callbacks.open_menu() end end, "Open womni menu")
   bind_action("H", function() if callbacks.setup_hooks then callbacks.setup_hooks() end end, "Setup/update womni hooks")
+  bind_action("g", function() if callbacks.open_goto then callbacks.open_goto() end end, "Goto Space or session")
 
   vim.api.nvim_create_autocmd("BufLeave", {
     buffer = buf,

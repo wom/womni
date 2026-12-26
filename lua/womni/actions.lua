@@ -1,3 +1,5 @@
+local config = require("womni.config")
+local git = require("womni.git")
 local hooks = require("womni.hooks")
 local providers = require("womni.providers")
 local review = require("womni.review")
@@ -687,6 +689,287 @@ end
 
 function M.open_review(opts)
   return review.open(opts)
+end
+
+local STATUS_PRIORITY = {
+  needs_you = 1,
+  done = 2,
+  working = 3,
+  idle = 4,
+  unknown = 5,
+  stopped = 6,
+}
+
+function M.goto_picker()
+  local sessions = store.all_sessions()
+  table.sort(sessions, function(a, b)
+    local pa = STATUS_PRIORITY[a.status or "unknown"] or 5
+    local pb = STATUS_PRIORITY[b.status or "unknown"] or 5
+    if pa ~= pb then
+      return pa < pb
+    end
+    local ta = a.needs_you_since or a.done_since or a.updated_at or a.created_at or 0
+    local tb = b.needs_you_since or b.done_since or b.updated_at or b.created_at or 0
+    if ta ~= tb then
+      return ta < tb
+    end
+    return a.id < b.id
+  end)
+
+  local items = {}
+  for _, sess in ipairs(sessions) do
+    local sp = store.get_space(sess.space_id)
+    local sp_name = sp and sp.name or "?"
+    local pmeta = providers.provider_meta(providers.effective_provider(sess))
+    local title = sess.label or sess.term_title or pmeta.label
+    local st = tostring(sess.status or "unknown")
+    local suffix = (sess.needs_you_reason and sess.needs_you_reason ~= "" and sess.status == "needs_you")
+      and (" — " .. sess.needs_you_reason)
+      or ""
+    table.insert(items, {
+      kind = "session",
+      id = sess.id,
+      status = st,
+      label = string.format("[%s] %s %s · %s%s", st, pmeta.icon, sp_name, title, suffix),
+    })
+  end
+
+  for _, sp in ipairs(store.state.spaces) do
+    local badge = git.format_badge(git.get_status(sp.dir))
+    local btxt = (badge ~= "") and (" " .. badge) or ""
+    local prefix = sp.is_worktree and "  └ " or ""
+    table.insert(items, {
+      kind = "space",
+      id = sp.id,
+      label = string.format("[space] %s%s%s · %s", prefix, sp.name, btxt, util.short_dir(sp.dir)),
+    })
+  end
+
+  if #items == 0 then
+    vim.notify("womni: no Spaces or sessions yet", vim.log.levels.INFO)
+    return false
+  end
+
+  vim.ui.select(items, {
+    prompt = "Womni Goto:",
+    format_item = function(item) return item.label end,
+  }, function(choice)
+    if not choice then
+      return
+    end
+    if choice.kind == "session" then
+      M.open_session(choice.id)
+    elseif choice.kind == "space" then
+      M.select_space(choice.id)
+    end
+  end)
+  return true
+end
+
+local function unique_worktree_space_name(repo_name, branch)
+  local base = branch:gsub("/", "-")
+  if not store.get_space_by_name(base) then
+    return base
+  end
+  local qualified = repo_name .. "/" .. base
+  if not store.get_space_by_name(qualified) then
+    return qualified
+  end
+  local n = 2
+  while store.get_space_by_name(qualified .. "-" .. tostring(n)) do
+    n = n + 1
+  end
+  return qualified .. "-" .. tostring(n)
+end
+
+function M.new_worktree(space_id, branch_override)
+  local sp = (space_id and store.get_space(space_id)) or store.get_active_space()
+  if not sp then
+    vim.notify("womni: no active Space", vim.log.levels.INFO)
+    return nil, "no active Space"
+  end
+  local parent_id = sp.is_worktree and sp.parent_space_id or sp.id
+
+  local function create(branch)
+    if not branch or vim.trim(branch) == "" then
+      return nil, "cancelled"
+    end
+    local clean_branch = vim.trim(branch)
+    local wt_path, err = git.create_worktree(sp.dir, clean_branch, config.get().worktree_dir)
+    if not wt_path then
+      vim.notify("womni: " .. tostring(err), vim.log.levels.ERROR)
+      return nil, err
+    end
+    local sp_name = unique_worktree_space_name(git.repo_name(sp.dir), clean_branch)
+    local new_sp, serr = spaces.create_space(sp_name, wt_path, {
+      parent_space_id = parent_id,
+      is_worktree = true,
+    })
+    if not new_sp then
+      return nil, serr
+    end
+    spaces.switch_space(new_sp.id)
+    git.refresh_async(wt_path, { force = true }, function()
+      if sidebar.is_open() then
+        sidebar.render()
+      end
+    end)
+    vim.notify("womni: opened worktree '" .. new_sp.name .. "'", vim.log.levels.INFO)
+    return new_sp, nil
+  end
+
+  if branch_override ~= nil then
+    return create(branch_override)
+  end
+  vim.ui.input({ prompt = "Worktree branch: " }, function(input)
+    if input and vim.trim(input) ~= "" then
+      create(input)
+    end
+  end)
+  return nil, nil
+end
+
+function M.open_worktree(space_id)
+  local sp = (space_id and store.get_space(space_id)) or store.get_active_space()
+  if not sp then
+    vim.notify("womni: no active Space", vim.log.levels.INFO)
+    return false
+  end
+  local list, err = git.list_worktrees(sp.dir)
+  if not list then
+    vim.notify("womni: " .. tostring(err), vim.log.levels.WARN)
+    return false
+  end
+  local norm_cur = util.normalize_dir(sp.dir)
+  local items = {}
+  for _, wt in ipairs(list) do
+    if not wt.bare and wt.path ~= norm_cur then
+      local label = wt.branch or vim.fs.basename(wt.path)
+      local existing = nil
+      for _, cand in ipairs(store.state.spaces) do
+        if util.normalize_dir(cand.dir) == wt.path then
+          existing = cand
+          break
+        end
+      end
+      table.insert(items, {
+        path = wt.path,
+        branch = wt.branch or vim.fs.basename(wt.path),
+        existing_id = existing and existing.id or nil,
+        label = string.format("%s · %s%s", label, util.short_dir(wt.path), existing and " (open)" or ""),
+      })
+    end
+  end
+  if #items == 0 then
+    vim.notify("womni: no other worktrees found for this repo", vim.log.levels.INFO)
+    return false
+  end
+  local parent_id = sp.is_worktree and sp.parent_space_id or sp.id
+  vim.ui.select(items, {
+    prompt = "Open worktree:",
+    format_item = function(item) return item.label end,
+  }, function(choice)
+    if not choice then
+      return
+    end
+    if choice.existing_id then
+      M.select_space(choice.existing_id)
+      return
+    end
+    local sp_name = unique_worktree_space_name(git.repo_name(sp.dir), choice.branch)
+    local new_sp = spaces.create_space(sp_name, choice.path, {
+      parent_space_id = parent_id,
+      is_worktree = true,
+    })
+    if new_sp then
+      spaces.switch_space(new_sp.id)
+      git.refresh_async(choice.path, { force = true }, function()
+        if sidebar.is_open() then
+          sidebar.render()
+        end
+      end)
+    end
+  end)
+  return true
+end
+
+function M.delete_worktree_checkout(space_id, opts)
+  opts = opts or {}
+  local sp = (space_id and store.get_space(space_id)) or store.get_active_space()
+  if not sp or not sp.is_worktree then
+    vim.notify("womni: selected Space is not a worktree checkout", vim.log.levels.WARN)
+    return false
+  end
+  local wt_dir = sp.dir
+  local wt_name = sp.name
+  local parent = sp.parent_space_id and store.get_space(sp.parent_space_id) or nil
+  local repo_dir = parent and parent.dir or nil
+  if not repo_dir then
+    local list = git.list_worktrees(wt_dir)
+    if list then
+      for _, wt in ipairs(list) do
+        if not wt.bare and wt.path ~= util.normalize_dir(wt_dir) then
+          repo_dir = wt.path
+          break
+        end
+      end
+    end
+  end
+  if not repo_dir then
+    vim.notify("womni: could not locate parent git repository for worktree", vim.log.levels.ERROR)
+    return false
+  end
+
+  local function perform()
+    -- Check attachment guard before closing Space
+    for _, sess in ipairs(store.sessions_in_space(sp.id)) do
+      if sess.status ~= "stopped" then
+        local ok_own, own_err = terminal.verify_live_ownership(sess)
+        if not ok_own then
+          vim.notify("womni: cannot delete worktree '" .. wt_name .. "': " .. tostring(own_err), vim.log.levels.WARN)
+          return false
+        end
+      end
+    end
+    local ok_rm, rm_err, needs_force = git.remove_worktree(repo_dir, wt_dir, { force = opts.force_git == true })
+    if not ok_rm then
+      if needs_force and not opts.force_git then
+        vim.ui.input({
+          prompt = string.format("Worktree '%s' has modified/untracked files. Force remove? [y/N]: ", wt_name),
+        }, function(ans)
+          if ans and (vim.trim(ans):lower() == "y" or vim.trim(ans):lower() == "yes") then
+            local ok_f, ferr = git.remove_worktree(repo_dir, wt_dir, { force = true })
+            if not ok_f then
+              vim.notify("womni: failed to remove worktree: " .. tostring(ferr), vim.log.levels.ERROR)
+              return
+            end
+            M.delete_space(sp.id, { force = true })
+            vim.notify("womni: deleted worktree checkout '" .. wt_name .. "' (branch kept)", vim.log.levels.INFO)
+          end
+        end)
+        return false
+      end
+      vim.notify("womni: failed to remove worktree: " .. tostring(rm_err), vim.log.levels.ERROR)
+      return false
+    end
+    local ok_del = M.delete_space(sp.id, { force = true })
+    if ok_del then
+      vim.notify("womni: deleted worktree checkout '" .. wt_name .. "' (branch kept)", vim.log.levels.INFO)
+    end
+    return ok_del
+  end
+
+  if opts.force then
+    return perform()
+  end
+  vim.ui.input({
+    prompt = string.format("Delete worktree checkout '%s' (%s)? Branch will be kept. [y/N]: ", wt_name, util.short_dir(wt_dir)),
+  }, function(ans)
+    if ans and (vim.trim(ans):lower() == "y" or vim.trim(ans):lower() == "yes") then
+      perform()
+    end
+  end)
+  return true
 end
 
 function M.scrollback(session_id)

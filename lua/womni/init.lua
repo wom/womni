@@ -1,7 +1,9 @@
 local actions = require("womni.actions")
 local config = require("womni.config")
+local git = require("womni.git")
 local journal = require("womni.journal")
 local menu = require("womni.menu")
+local notify = require("womni.notify")
 local providers = require("womni.providers")
 local review = require("womni.review")
 local sidebar = require("womni.sidebar")
@@ -21,6 +23,7 @@ local mapped_scroll = false
 
 local function wire_callbacks()
   status.set_sidebar_win_fn(sidebar.is_sidebar_win)
+  status.set_transition_listener(notify.on_transition)
   spaces.set_sidebar_callbacks({
     is_sidebar_win = sidebar.is_sidebar_win,
     sync_tab = sidebar.sync_tab,
@@ -42,6 +45,7 @@ local function wire_callbacks()
     open_new_session = function(spid, ctx_opts) menu.open_new_session(spid, ctx_opts) end,
     stop_session = function(sid) actions.stop_current(sid) end,
     forget_session = function(sid) actions.forget_stopped(sid) end,
+    open_goto = function() actions.goto_picker() end,
   })
   splash.set_callbacks({
     start_provider = function(prov) actions.start_provider(prov) end,
@@ -51,6 +55,7 @@ local function wire_callbacks()
     new_space = function() actions.new_space() end,
     open_menu = function() menu.open() end,
     setup_hooks = function() actions.setup_hooks() end,
+    open_goto = function() actions.goto_picker() end,
   })
   journal.set_handler(function(sess, ev)
     providers.apply_event(sess, ev)
@@ -61,6 +66,7 @@ local function wire_callbacks()
       sidebar.render()
     end
     splash.render_all()
+    notify.update_window_title()
   end)
 end
 
@@ -125,11 +131,20 @@ local function register_commands()
 
   vim.api.nvim_create_user_command("WomniSplash", function()
     actions.open_splash()
-  end, { desc = "Show the womni splash screen in the active pane" })
+  end, { desc = "Open the womni welcome popup" })
 
   vim.api.nvim_create_user_command("WomniCopilotResume", function()
     actions.resume_copilot_session()
   end, { desc = "Browse and resume a saved GitHub Copilot CLI session" })
+
+  vim.api.nvim_create_user_command("WomniGoto", function()
+    actions.goto_picker()
+  end, { desc = "Fuzzy-jump to any womni Space or session" })
+
+  vim.api.nvim_create_user_command("WomniWorktree", function(opts)
+    local branch = opts.args ~= "" and opts.args or nil
+    actions.new_worktree(nil, branch)
+  end, { nargs = "?", desc = "Create and open a git worktree as a child Space" })
 
   vim.api.nvim_create_user_command("WomniSetupHooks", function()
     actions.setup_hooks()
@@ -363,6 +378,12 @@ local function register_autocmds()
         store.state.active_space_id = sp.id
       end
       status.acknowledge_viewed()
+      notify.update_window_title()
+      git.refresh_spaces(function()
+        if sidebar.is_open() then
+          sidebar.render()
+        end
+      end)
     end,
   })
 
@@ -431,6 +452,12 @@ local function register_autocmds()
       status.set_ui_focused(true)
       journal.replay_all()
       status.acknowledge_viewed()
+      notify.update_window_title()
+      git.refresh_spaces(function()
+        if sidebar.is_open() then
+          sidebar.render()
+        end
+      end)
     end,
   })
 
