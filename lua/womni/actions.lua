@@ -3,6 +3,7 @@ local providers = require("womni.providers")
 local review = require("womni.review")
 local sidebar = require("womni.sidebar")
 local spaces = require("womni.spaces")
+local splash = require("womni.splash")
 local status = require("womni.status")
 local store = require("womni.store")
 local terminal = require("womni.terminal")
@@ -581,11 +582,14 @@ function M.toggle_sidebar()
 end
 
 function M.focus_sidebar()
-  local first_audit, audit_res = ensure_audit_and_poll()
+  ensure_audit_and_poll()
   sidebar.open({ focus = true })
-  if first_audit and audit_res and audit_res.entries and #audit_res.entries > 0 then
-    review.open({ skip_audit = true })
-  end
+  splash.open_popup({ once = true })
+end
+
+function M.open_splash()
+  local _, buf = splash.open_popup()
+  return buf
 end
 
 function M.toggle_view()

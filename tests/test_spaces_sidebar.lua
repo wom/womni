@@ -698,4 +698,63 @@ H.test("session buffer maps Normal-mode paging keys and tmux.sync_config reloads
   H.assert_true(saw_source, "sync_config issued source-file after tmux.conf changed")
 end)
 
+H.test("splash screen shows in empty Spaces, yields to sessions, returns on close_pane, and focus_sidebar skips auto-review", function()
+  local env7 = H.new_temp_env()
+  local ctx7 = H.setup_fresh_womni(env7)
+  local review = require("womni.review")
+  local sp = spaces.create_space("splash-sp", env7.space_a)
+  local mains = spaces.main_windows(sp.tabpage)
+  H.assert_eq(#mains, 1, "one main pane")
+  local sbuf = vim.api.nvim_win_get_buf(mains[1])
+  H.assert_eq(vim.bo[sbuf].filetype, "womni_splash", "empty Space displays splash buffer")
+  local txt = table.concat(vim.api.nvim_buf_get_lines(sbuf, 0, -1, false), "\n")
+  H.assert_contains(txt, "██╗", "ASCII art logo rendered")
+  H.assert_contains(txt, "splash-sp", "active Space name shown")
+  H.assert_contains(txt, "[c] Codex", "Codex shortcut shown")
+  H.assert_contains(txt, "[p] Copilot", "Copilot shortcut shown")
+  H.assert_contains(txt, "[a] agy", "agy shortcut shown")
+  H.assert_contains(txt, "[t] Shell", "Shell shortcut shown")
+
+  -- Starting a session replaces splash in place without extra split and restores normal window opts
+  local sess = terminal.start_session({ space = sp, provider = "shell" })
+  H.assert_eq(#spaces.main_windows(sp.tabpage), 1, "session replaced splash without splitting")
+  H.assert_eq(vim.api.nvim_get_current_buf(), sess.bufnr, "session buffer active")
+  H.assert_false(vim.wo[mains[1]].winfixwidth, "winfixwidth false after replacing splash")
+
+  -- Closing lone main pane shows splash again while keeping session alive
+  actions.close_pane(mains[1])
+  local after_buf = vim.api.nvim_win_get_buf(mains[1])
+  H.assert_eq(vim.bo[after_buf].filetype, "womni_splash", "closing lone pane restores splash")
+  H.assert_true(vim.api.nvim_buf_is_valid(sess.bufnr) and sess.status ~= "stopped", "session stayed alive")
+
+  -- focus_sidebar opens the floating WOMNI welcome popup once, dismisses easily, and skips auto-review
+  local env8 = H.new_temp_env()
+  local ctx8 = H.setup_fresh_womni(env8)
+  local splash = require("womni.splash")
+  local sp_r = spaces.create_space("rev-sp", env8.space_a)
+  local detached = terminal.start_session({ space = sp_r, provider = "shell" })
+  detached.bufnr = nil
+  detached.job_id = nil
+  store.state.audit_done = false
+  H.assert_true(ctx8.mock_server.sessions[detached.tmux_session] ~= nil, "detached session live in tmux")
+  actions.focus_sidebar()
+  H.assert_true(sidebar.is_open(), "sidebar opened")
+  H.assert_false(review.is_open(), "Review Sessions popup did NOT auto-open")
+  H.assert_true(splash.is_popup_open(), "welcome popup opened on first entry")
+  local ptxt = table.concat(vim.api.nvim_buf_get_lines(vim.api.nvim_get_current_buf(), 0, -1, false), "\n")
+  H.assert_contains(ptxt, "██╗", "welcome popup contains WOMNI ASCII art")
+  H.assert_contains(ptxt, "Dismiss", "welcome popup shows dismiss hint")
+  -- Press <Esc> to dismiss immediately
+  vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes("<Esc>", true, false, true), "x", false)
+  H.assert_false(splash.is_popup_open(), "Esc dismissed welcome popup")
+  -- Second focus_sidebar does NOT re-open welcome popup
+  actions.focus_sidebar()
+  H.assert_false(splash.is_popup_open(), "welcome popup only auto-shows once")
+  -- :WomniSplash / open_splash opens popup on demand anytime
+  actions.open_splash()
+  H.assert_true(splash.is_popup_open(), "open_splash shows popup on demand")
+  vim.api.nvim_feedkeys(" ", "x", false)
+  H.assert_false(splash.is_popup_open(), "Space dismissed welcome popup")
+end)
+
 H.summary("test_spaces_sidebar")

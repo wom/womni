@@ -6,6 +6,7 @@ local providers = require("womni.providers")
 local review = require("womni.review")
 local sidebar = require("womni.sidebar")
 local spaces = require("womni.spaces")
+local splash = require("womni.splash")
 local status = require("womni.status")
 local store = require("womni.store")
 local terminal = require("womni.terminal")
@@ -42,6 +43,14 @@ local function wire_callbacks()
     stop_session = function(sid) actions.stop_current(sid) end,
     forget_session = function(sid) actions.forget_stopped(sid) end,
   })
+  splash.set_callbacks({
+    start_provider = function(prov) actions.start_provider(prov) end,
+    next_input = function() actions.next_input() end,
+    next_done = function() actions.next_done() end,
+    open_review = function(opts) actions.open_review(opts) end,
+    new_space = function() actions.new_space() end,
+    open_menu = function() menu.open() end,
+  })
   journal.set_handler(function(sess, ev)
     providers.apply_event(sess, ev)
   end)
@@ -50,6 +59,7 @@ local function wire_callbacks()
     if sidebar.is_open() then
       sidebar.render()
     end
+    splash.render_all()
   end)
 end
 
@@ -111,6 +121,10 @@ local function register_commands()
   vim.api.nvim_create_user_command("WomniReview", function()
     actions.open_review()
   end, { desc = "Audit and review detached background sessions" })
+
+  vim.api.nvim_create_user_command("WomniSplash", function()
+    actions.open_splash()
+  end, { desc = "Show the womni splash screen in the active pane" })
 
   vim.api.nvim_create_user_command("WomniSetupHooks", function()
     actions.setup_hooks()
@@ -375,6 +389,7 @@ local function register_autocmds()
     group = augroup,
     callback = function()
       sidebar.on_win_resized()
+      splash.render_all()
     end,
   })
 
@@ -439,13 +454,12 @@ local function register_autocmds()
     group = augroup,
     callback = function()
       if review.should_auto_audit() then
-        local res = review.audit()
+        review.audit()
         if store.state.active_space_id and store.get_space(store.state.active_space_id) then
           spaces.switch_space(store.state.active_space_id)
         end
-        if res and #res.entries > 0 then
-          review.open({ skip_audit = true })
-        end
+        sidebar.open()
+        splash.open_popup({ once = true })
         review.start_poll_timer()
       end
     end,

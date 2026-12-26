@@ -1,5 +1,6 @@
 local config = require("womni.config")
 local providers = require("womni.providers")
+local splash = require("womni.splash")
 local store = require("womni.store")
 local util = require("womni.util")
 
@@ -164,10 +165,7 @@ local function reset_main_win_opts(win)
 end
 
 local function make_empty_scratch()
-  local buf = vim.api.nvim_create_buf(true, false)
-  vim.bo[buf].buftype = ""
-  vim.bo[buf].bufhidden = "hide"
-  return buf
+  return splash.create_buf()
 end
 
 local function describe_win(win)
@@ -319,7 +317,10 @@ local function apply_layout_node(node, target_win, last_focused, state_out)
     local buf = buf_for_pane_desc(node.pane)
     if vim.api.nvim_win_is_valid(target_win) then
       vim.api.nvim_win_set_buf(target_win, buf)
-      if node.cursor and type(node.cursor) == "table" and node.cursor[1] then
+      if splash.is_splash_buf(buf) then
+        splash.apply_win_opts(target_win)
+        splash.render(buf, target_win)
+      elseif node.cursor and type(node.cursor) == "table" and node.cursor[1] then
         local max_row = math.max(1, vim.api.nvim_buf_line_count(buf))
         local row = math.min(node.cursor[1], max_row)
         local col = node.cursor[2] or 0
@@ -469,6 +470,9 @@ local function can_reuse_current_empty_tab()
     return false
   end
   local buf = vim.api.nvim_win_get_buf(mains[1])
+  if splash.is_splash_buf(buf) then
+    return true
+  end
   local name = vim.api.nvim_buf_get_name(buf)
   local modified = vim.bo[buf].modified
   local lines = vim.api.nvim_buf_get_lines(buf, 0, 2, false)
@@ -497,6 +501,18 @@ function M.ensure_tabpage(space, opts)
     M.restore_layout(space)
   end
   local mains = M.main_windows(tab)
+  if not space.layout and #mains == 1 and vim.api.nvim_win_is_valid(mains[1]) then
+    local b = vim.api.nvim_win_get_buf(mains[1])
+    if not splash.is_splash_buf(b) and vim.bo[b].filetype ~= "womni_placeholder" then
+      local name = vim.api.nvim_buf_get_name(b)
+      local modified = vim.bo[b].modified
+      local lines = vim.api.nvim_buf_get_lines(b, 0, 2, false)
+      local empty_content = (#lines == 0) or (#lines == 1 and lines[1] == "")
+      if name == "" and not modified and empty_content and vim.bo[b].buftype == "" then
+        splash.show_in_win(mains[1])
+      end
+    end
+  end
   if mains[1] and (not space.last_win or not vim.api.nvim_win_is_valid(space.last_win)) then
     space.last_win = mains[1]
   end
@@ -584,7 +600,7 @@ local function is_replaceable_buf(buf)
     return false
   end
   local ft = vim.bo[buf].filetype
-  if ft == "womni_placeholder" then
+  if ft == "womni_placeholder" or ft == "womni_splash" then
     return true
   end
   local name = vim.api.nvim_buf_get_name(buf)
@@ -668,7 +684,11 @@ function M.open_in_main_area(space, bufnr, opts)
   if opts.reuse_placeholder_bufnr and not explicit_split then
     local pw = M.find_win_with_buf(tab, opts.reuse_placeholder_bufnr)
     if pw then
+      local was_splash = splash.is_splash_buf(vim.api.nvim_win_get_buf(pw))
       vim.api.nvim_win_set_buf(pw, bufnr)
+      if was_splash then
+        reset_main_win_opts(pw)
+      end
       vim.api.nvim_set_current_win(pw)
       space.last_win = pw
       return pw
@@ -701,7 +721,11 @@ function M.open_in_main_area(space, bufnr, opts)
   end
 
   if not want_split then
+    local was_splash = splash.is_splash_buf(vim.api.nvim_win_get_buf(target_win))
     vim.api.nvim_win_set_buf(target_win, bufnr)
+    if was_splash then
+      reset_main_win_opts(target_win)
+    end
     vim.api.nvim_set_current_win(target_win)
     space.last_win = target_win
     return target_win
@@ -804,8 +828,7 @@ function M.close_pane(space, target_win)
     end
     return true, "closed"
   end
-  local scratch = make_empty_scratch()
-  vim.api.nvim_win_set_buf(win, scratch)
+  splash.show_in_win(win)
   vim.api.nvim_set_current_win(win)
   if space then
     space.last_win = win
@@ -865,9 +888,7 @@ function M.on_win_closed(closed_win_str)
       end
       vim.cmd("rightbelow vsplit")
       local new_win = vim.api.nvim_get_current_win()
-      local buf = make_empty_scratch()
-      vim.api.nvim_win_set_buf(new_win, buf)
-      reset_main_win_opts(new_win)
+      splash.show_in_win(new_win)
       local width = store.state.sidebar_width or config.get().sidebar_width
       if vim.api.nvim_win_is_valid(sb_win) then
         pcall(vim.api.nvim_win_set_width, sb_win, width)

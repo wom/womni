@@ -425,6 +425,7 @@ function M.setup_fresh_womni(env)
   journal.stop()
   providers.stop_all_watches()
   sidebar.reset()
+  require("womni.splash").reset()
   status.reset()
   store.reset()
 

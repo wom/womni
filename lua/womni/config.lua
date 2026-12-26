@@ -101,6 +101,16 @@ function M.setup_highlights()
   set(0, "WomniAction", { default = true, bold = true, link = "Special" })
   set(0, "WomniVisible", { default = true, bold = true, link = "Special" })
   set(0, "WomniDim", { default = true, link = "NonText" })
+  set(0, "WomniSplash1", { default = true, bold = true, link = "Keyword" })
+  set(0, "WomniSplash2", { default = true, bold = true, link = "Title" })
+  set(0, "WomniSplash3", { default = true, bold = true, link = "Function" })
+  set(0, "WomniSplash4", { default = true, bold = true, link = "DiagnosticInfo" })
+  set(0, "WomniSplash5", { default = true, bold = true, link = "DiagnosticOk" })
+  set(0, "WomniSplash6", { default = true, bold = true, link = "Special" })
+  set(0, "WomniSplashShadow", { default = true, link = "NonText" })
+  set(0, "WomniSplashSub", { default = true, italic = true, link = "Comment" })
+  set(0, "WomniSplashKey", { default = true, bold = true, link = "Special" })
+  set(0, "WomniSplashOrnament", { default = true, link = "Special" })
 end
 
 return M

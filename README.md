@@ -37,7 +37,8 @@ Run `:WomniSetupHooks` once to idempotently install `womni` hook entries alongsi
 | `:WomniBack` | Return to the pre-triage Space and exact pane |
 | `:WomniScrollback` | Open the active tmux session's scrollback in a scratch buffer |
 | `:WomniZoom` | Toggle zoom on the active pane in the current Space |
-| `:WomniReview` | Audit and review detached background sessions |
+| `:WomniSplash` | Show the womni splash screen in the active pane |
+| `:WomniReview` | Audit and review detached background sessions (on-demand) |
 | `:WomniSetupHooks` | Idempotently install/update hook entries |
 | `:WomniSpace [name] [dir]` | Create or switch to a Space |
 | `:WomniDeleteSpace[!] [name]` | Delete a Space (stops its sessions after confirmation; `!` skips prompt) |
