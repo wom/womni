@@ -12,18 +12,12 @@ export XDG_CACHE_HOME="$TMP_XDG/cache"
 mkdir -p "$XDG_STATE_HOME" "$XDG_DATA_HOME" "$XDG_CONFIG_HOME" "$XDG_CACHE_HOME"
 
 FAIL=0
-for test_file in \
-  "$ROOT/tests/test_spaces_sidebar.lua" \
-  "$ROOT/tests/test_status_triage.lua" \
-  "$ROOT/tests/test_persistence_resume.lua" \
-  "$ROOT/tests/test_recovery_audit.lua" \
-  "$ROOT/tests/test_e2e_terminal.lua" \
-  "$ROOT/tests/test_real_tmux.lua"; do
+shopt -s nullglob
+for test_file in "$ROOT"/tests/test_*.lua; do
   echo "==> Running $(basename "$test_file")"
   if ! nvim --headless -u NONE \
     --cmd "set rtp^=$ROOT" \
-    -c "luafile $test_file" \
-    -c "qa!"; then
+    -l "$test_file"; then
     FAIL=1
   fi
 done

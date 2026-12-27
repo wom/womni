@@ -5,21 +5,38 @@ local M = {}
 
 local cache = {} -- normalized dir -> { is_repo, branch, ahead, behind, dirty, fetched_at }
 local in_flight = {} -- normalized dir -> true
+local pending_force = {} -- normalized dir -> cb|true
+local reset_epoch = 0
+local dir_epochs = {} -- normalized dir -> integer
 local runner_fn = nil
 local CACHE_TTL_SEC = 10
+
+function M.canonical_dir(dir)
+  local norm = util.normalize_dir(dir)
+  local real = vim.uv.fs_realpath(norm)
+  if real and real ~= "" then
+    return vim.fs.normalize(real)
+  end
+  return norm
+end
 
 function M.set_runner(fn)
   runner_fn = fn
 end
 
 function M.reset()
+  reset_epoch = reset_epoch + 1
   cache = {}
   in_flight = {}
+  pending_force = {}
+  dir_epochs = {}
 end
 
 function M.invalidate(dir)
   if dir and dir ~= "" then
-    cache[util.normalize_dir(dir)] = nil
+    local norm = util.normalize_dir(dir)
+    dir_epochs[norm] = (dir_epochs[norm] or 0) + 1
+    cache[norm] = nil
   end
 end
 
@@ -145,6 +162,12 @@ function M.refresh_async(dir, opts, on_update)
   end
   local norm = util.normalize_dir(dir)
   if not util.dir_exists(norm) then
+    if cache[norm] ~= nil then
+      cache[norm] = nil
+      if on_update then
+        pcall(on_update, nil, norm)
+      end
+    end
     return
   end
   local existing = cache[norm]
@@ -153,22 +176,44 @@ function M.refresh_async(dir, opts, on_update)
     return
   end
   if in_flight[norm] then
+    if opts.force then
+      pending_force[norm] = on_update or true
+    end
     return
   end
+  local my_reset = reset_epoch
+  local my_dir_epoch = dir_epochs[norm] or 0
   in_flight[norm] = true
   run_async({ "git", "-C", norm, "status", "--porcelain=v2", "--branch" }, function(res)
+    if my_reset ~= reset_epoch or my_dir_epoch ~= (dir_epochs[norm] or 0) then
+      if my_reset == reset_epoch then
+        in_flight[norm] = nil
+      end
+      return
+    end
     in_flight[norm] = nil
-    local next_info
+    local next_info = nil
     if res and res.code == 0 then
       next_info = M.parse_status_v2(res.stdout)
+      next_info.fetched_at = util.now()
     else
-      next_info = { is_repo = false, branch = nil, ahead = 0, behind = 0, dirty = false }
+      local stderr = tostring((res and res.stderr) or ""):lower()
+      if stderr:find("not a git repository", 1, true) then
+        next_info = { is_repo = false, branch = nil, ahead = 0, behind = 0, dirty = false, fetched_at = util.now() }
+      end
     end
-    next_info.fetched_at = util.now()
-    local changed = not status_equal(existing, next_info)
-    cache[norm] = next_info
-    if changed and on_update then
-      pcall(on_update, next_info, norm)
+    if next_info then
+      local changed = not status_equal(existing, next_info)
+      cache[norm] = next_info
+      if changed and on_update then
+        pcall(on_update, next_info, norm)
+      end
+    end
+    local pf = pending_force[norm]
+    if pf then
+      pending_force[norm] = nil
+      local pf_cb = type(pf) == "function" and pf or on_update
+      M.refresh_async(norm, { force = true }, pf_cb)
     end
   end)
 end
@@ -185,22 +230,50 @@ function M.refresh_spaces(opts, on_update)
   end
 end
 
+function M.is_git_repo_fast(dir)
+  if not dir or dir == "" then
+    return false
+  end
+  local norm = util.normalize_dir(dir)
+  if not util.dir_exists(norm) then
+    cache[norm] = nil
+    return false
+  end
+  local cached = cache[norm]
+  if cached and cached.fetched_at and (util.now() - cached.fetched_at) < CACHE_TTL_SEC then
+    return cached.is_repo == true
+  end
+  M.refresh_async(norm)
+  local found = vim.fs.find(".git", { path = norm, upward = true })
+  return found ~= nil and #found > 0
+end
+
 function M.is_git_repo(dir)
   if not dir or dir == "" then
     return false
   end
   local norm = util.normalize_dir(dir)
   if not util.dir_exists(norm) then
+    cache[norm] = nil
     return false
   end
   local cached = cache[norm]
-  if cached then
+  if cached and cached.fetched_at and (util.now() - cached.fetched_at) < CACHE_TTL_SEC then
     return cached.is_repo == true
   end
   local res = run_sync({ "git", "-C", norm, "rev-parse", "--is-inside-work-tree" })
   local ok = res and res.code == 0 and vim.trim(res.stdout or "") == "true"
-  if not ok then
-    cache[norm] = { is_repo = false, fetched_at = util.now() }
+  if ok then
+    if cached and cached.is_repo then
+      cached.fetched_at = util.now()
+    else
+      cache[norm] = { is_repo = true, fetched_at = util.now() }
+    end
+  else
+    local stderr = tostring((res and res.stderr) or ""):lower()
+    if stderr:find("not a git repository", 1, true) then
+      cache[norm] = { is_repo = false, fetched_at = util.now() }
+    end
   end
   return ok
 end
@@ -280,6 +353,9 @@ end
 function M.create_worktree(dir, branch, worktree_root)
   local norm = util.normalize_dir(dir)
   local clean_branch = vim.trim(tostring(branch or ""))
+  if clean_branch == "" or clean_branch:sub(1, 1) == "-" then
+    return nil, "invalid branch name"
+  end
   local slug = M.branch_slug(clean_branch)
   if not slug then
     return nil, "invalid branch name"
@@ -300,9 +376,9 @@ function M.create_worktree(dir, branch, worktree_root)
 
   local argv
   if M.branch_exists(norm, clean_branch) then
-    argv = { "git", "-C", norm, "worktree", "add", wt_path, clean_branch }
+    argv = { "git", "-C", norm, "worktree", "add", "--", wt_path, clean_branch }
   else
-    argv = { "git", "-C", norm, "worktree", "add", "-b", clean_branch, wt_path }
+    argv = { "git", "-C", norm, "worktree", "add", "-b", clean_branch, "--", wt_path }
   end
   local res = run_sync(argv, 15000)
   if not res or res.code ~= 0 then
@@ -322,6 +398,7 @@ function M.remove_worktree(repo_dir, wt_path, opts)
   if opts.force then
     table.insert(argv, "--force")
   end
+  table.insert(argv, "--")
   table.insert(argv, norm_wt)
   local res = run_sync(argv, 15000)
   if not res or res.code ~= 0 then

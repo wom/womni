@@ -78,9 +78,21 @@ def _passes_subagent_guard(provider, data, event_name):
     return True
 
 
+_MAX_STDIN_BYTES = 2 * 1024 * 1024
+
+
+def _scalar_str(val, max_len=512):
+    if val is None or isinstance(val, bool) or not isinstance(val, (str, int, float)):
+        return None
+    s = str(val)
+    if not s:
+        return None
+    return s[:max_len]
+
+
 def _build_record(provider, run_id, data, event_name):
-    native_id = _first_nonempty(data, "session_id", "sessionId", "conversationId", "conversation_id")
-    turn_id = _first_nonempty(data, "turn_id", "turnId", "invocationId", "invocation_id")
+    native_id = _scalar_str(_first_nonempty(data, "session_id", "sessionId", "conversationId", "conversation_id"))
+    turn_id = _scalar_str(_first_nonempty(data, "turn_id", "turnId", "invocationId", "invocation_id"))
     tool_call = data.get("toolCall")
     if not isinstance(tool_call, dict):
         tool_call = data.get("tool_call")
@@ -98,12 +110,14 @@ def _build_record(provider, run_id, data, event_name):
             tool_name = _first_nonempty(tool_call, "name", "tool_name", "toolName")
         if request_id is None:
             request_id = _first_nonempty(tool_call, "id", "toolCallId", "request_id")
-    notification_type = _first_nonempty(data, "notification_type", "notificationType")
-    termination_reason = _first_nonempty(data, "terminationReason", "termination_reason")
+    request_id = _scalar_str(request_id)
+    tool_name = _scalar_str(tool_name)
+    notification_type = _scalar_str(_first_nonempty(data, "notification_type", "notificationType"))
+    termination_reason = _scalar_str(_first_nonempty(data, "terminationReason", "termination_reason"))
     fully_idle = data.get("fullyIdle")
     if fully_idle is None:
         fully_idle = data.get("fully_idle")
-    cwd = _first_nonempty(data, "cwd")
+    cwd = _scalar_str(_first_nonempty(data, "cwd"), max_len=1024)
 
     # Never persist prompt text, tool inputs, or tool outputs.
     rec = {
@@ -114,21 +128,21 @@ def _build_record(provider, run_id, data, event_name):
         "ts": time.time(),
     }
     if native_id is not None:
-        rec["native_id"] = str(native_id)
+        rec["native_id"] = native_id
     if turn_id is not None:
-        rec["turn_id"] = str(turn_id)
+        rec["turn_id"] = turn_id
     if request_id is not None:
-        rec["request_id"] = str(request_id)
+        rec["request_id"] = request_id
     if tool_name is not None:
-        rec["tool_name"] = str(tool_name)
+        rec["tool_name"] = tool_name
     if notification_type is not None:
-        rec["notification_type"] = str(notification_type)
+        rec["notification_type"] = notification_type
     if termination_reason is not None:
-        rec["termination_reason"] = str(termination_reason)
+        rec["termination_reason"] = termination_reason
     if isinstance(fully_idle, bool):
         rec["fully_idle"] = fully_idle
     if cwd is not None:
-        rec["cwd"] = str(cwd)
+        rec["cwd"] = cwd
     return rec
 
 
@@ -137,9 +151,15 @@ def _append_jsonl(path, rec):
     if parent:
         os.makedirs(parent, mode=0o700, exist_ok=True)
     line = (json.dumps(rec, separators=(",", ":"), ensure_ascii=False) + "\n").encode("utf-8")
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(path, flags, 0o600)
     try:
-        os.write(fd, line)
+        view = memoryview(line)
+        while view:
+            written = os.write(fd, view)
+            if written <= 0:
+                break
+            view = view[written:]
     finally:
         os.close(fd)
 
@@ -159,9 +179,9 @@ def main():
 
     provider = (args.provider or os.environ.get("WOMNI_PROVIDER", "") or "generic").strip().lower()
 
-    raw = sys.stdin.read()
+    raw = sys.stdin.read(_MAX_STDIN_BYTES + 1)
     data = {}
-    if raw and raw.strip():
+    if raw and len(raw) <= _MAX_STDIN_BYTES and raw.strip():
         parsed = json.loads(raw)
         if isinstance(parsed, dict):
             data = parsed

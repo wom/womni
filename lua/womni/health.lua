@@ -10,15 +10,22 @@ local function is_dir_writable(dir)
     return false, "invalid path"
   end
   local probe = dir
-  while not util.dir_exists(probe) do
+  while true do
+    local st = vim.uv.fs_stat(probe)
+    if st then
+      if st.type ~= "directory" then
+        return false, "path exists and is not a directory: " .. probe
+      end
+      break
+    end
     local parent = vim.fs.dirname(probe)
     if not parent or parent == probe then
       return false, "no existing ancestor directory"
     end
     probe = parent
   end
-  -- Check write permission (POSIX access W_OK == 2) without mutating disk
-  local ok = vim.uv.fs_access(probe, "W")
+  -- Check write+execute permission (POSIX access W_OK | X_OK) without mutating disk
+  local ok = vim.uv.fs_access(probe, "WX")
   if ok then
     return true, nil
   end
@@ -89,10 +96,20 @@ function M.check()
 
   -- 5. Focus-event support (FocusGained / FocusLost)
   if vim.env.TMUX and vim.env.TMUX ~= "" then
+    local tmux_bin = opts.tmux_bin or "tmux"
     local ok_sys, res = pcall(function()
-      return vim.system({ opts.tmux_bin or "tmux", "show-options", "-gv", "focus-events" }, { text = true, timeout = 2000 }):wait()
+      return vim.system({ tmux_bin, "show-options", "-qsv", "focus-events" }, { text = true, timeout = 2000 }):wait()
     end)
-    if ok_sys and res.code == 0 and vim.trim(res.stdout or "") == "on" then
+    local val = (ok_sys and res.code == 0) and vim.trim(res.stdout or "") or ""
+    if val == "" then
+      local ok_g, res_g = pcall(function()
+        return vim.system({ tmux_bin, "show-options", "-qgv", "focus-events" }, { text = true, timeout = 2000 }):wait()
+      end)
+      if ok_g and res_g.code == 0 then
+        val = vim.trim(res_g.stdout or "")
+      end
+    end
+    if val == "on" then
       health.ok("outer tmux has focus-events on")
     else
       health.warn("running inside outer tmux; enable `set -g focus-events on` for accurate FocusGained/FocusLost")

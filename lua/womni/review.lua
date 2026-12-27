@@ -21,6 +21,7 @@ local stale_notice = nil
 local stdin_read = false
 local audit_epoch = 0
 local poll_timer = nil
+local poll_interval_ms = nil
 local poll_in_flight = false
 local poll_backoff_until = 0
 
@@ -41,6 +42,7 @@ local STATE_LABELS = {
   working = "Working",
   done = "Done",
   idle = "Idle",
+  initial = "Initial",
   unknown = "Unknown",
   stopped = "Stopped",
 }
@@ -105,8 +107,6 @@ local function infer_state_from_journal(run_id, provider, pane_title)
     seen_event_ids = {},
     journal_offset = 0,
   }
-  local prev_focused = status.is_ui_focused()
-  status.set_ui_focused(false)
   if run_id and run_id ~= "" then
     local path = journal.journal_path(run_id)
     local raw = util.read_file(path)
@@ -115,16 +115,15 @@ local function infer_state_from_journal(run_id, provider, pane_title)
         if line ~= "" then
           local ok, ev = pcall(vim.json.decode, line)
           if ok and type(ev) == "table" and ev.run_id == run_id then
-            providers.apply_event(fake_sess, ev, { dry_run = true })
+            providers.apply_event(fake_sess, ev, { dry_run = true, silent = true })
           end
         end
       end
     end
   end
   if pane_title and pane_title ~= "" then
-    providers.apply_title(fake_sess, pane_title, { dry_run = true })
+    providers.apply_title(fake_sess, pane_title, { dry_run = true, silent = true })
   end
-  status.set_ui_focused(prev_focused)
   return fake_sess.status
 end
 
@@ -199,23 +198,7 @@ local function snapshot_known_runs()
   return snap
 end
 
-local function replace_dead_buf(sess, old_buf)
-  if not old_buf or not vim.api.nvim_buf_is_valid(old_buf) then
-    return
-  end
-  local placeholder = nil
-  for _, win in ipairs(vim.api.nvim_list_wins()) do
-    if vim.api.nvim_win_is_valid(win) and vim.api.nvim_win_get_buf(win) == old_buf then
-      if not placeholder then
-        placeholder = spaces.get_or_create_placeholder(sess)
-      end
-      pcall(vim.api.nvim_win_set_buf, win, placeholder)
-    end
-  end
-  pcall(vim.api.nvim_buf_delete, old_buf, { force = true })
-end
-
-local function reconcile(live, err, known_runs)
+local function reconcile(live, err, known_runs, clients_map)
   if not live then
     store.state.audit_stale = true
     store.state.audit_error = err or "discovery failed"
@@ -238,7 +221,7 @@ local function reconcile(live, err, known_runs)
     local owned = tsess.owner == "1"
     local saved = (tsess.session_id ~= "" and store.get_session(tsess.session_id))
       or store.get_session_by_tmux(tsess.name)
-    local is_match = owned and saved ~= nil and tsess.run_id ~= "" and saved.run_id == tsess.run_id
+    local is_match = owned and saved ~= nil and saved.status ~= "stopped" and tsess.run_id ~= "" and saved.run_id == tsess.run_id
 
     if not owned then
       -- Uncertain ownership: always treat as read-only
@@ -270,7 +253,7 @@ local function reconcile(live, err, known_runs)
         local can_kill = (attached == 0)
         local client_name = nil
         if attached == 1 then
-          local sole, cname = terminal.is_our_sole_client(saved, tsess.name, attached)
+          local sole, cname = terminal.is_our_sole_client(saved, tsess.name, attached, clients_map and clients_map[tsess.name] or nil)
           if sole then
             can_kill = true
             client_name = cname
@@ -296,21 +279,14 @@ local function reconcile(live, err, known_runs)
             pane_dead = true,
           })
           if killed then
-            local old_buf = saved.bufnr
-            providers.on_session_stopped(saved)
-            saved.bufnr = nil
-            saved.job_id = nil
-            saved.attached_elsewhere = false
-            saved.uncertain_owner = false
-            saved.last_exit_code = tsess.pane_dead_status
-            saved.last_error = trimmed
-            status.transition(saved, "stopped", { ts = util.now() })
+            terminal.finalize_stopped(saved, {
+              exit_code = tsess.pane_dead_status,
+              error = trimmed,
+              skip_save = true,
+              replay = false,
+            })
             if old_run then
               table.insert(runs_to_prune, old_run)
-            end
-            replace_dead_buf(saved, old_buf)
-            if saved.placeholder_bufnr and vim.api.nvim_buf_is_valid(saved.placeholder_bufnr) then
-              spaces.render_placeholder(saved)
             end
           end
         else
@@ -351,7 +327,7 @@ local function reconcile(live, err, known_runs)
       if attached_count == 0 then
         saved.attached_elsewhere = false
       elseif attached_count == 1 and local_attached then
-        saved.attached_elsewhere = not terminal.is_our_sole_client(saved, tsess.name, attached_count)
+        saved.attached_elsewhere = not terminal.is_our_sole_client(saved, tsess.name, attached_count, clients_map and clients_map[tsess.name] or nil)
       else
         saved.attached_elsewhere = true
       end
@@ -426,15 +402,12 @@ local function reconcile(live, err, known_runs)
     local existed_before_discovery = (known_runs == nil) or (known_runs[sess.id] == sess.run_id)
     if existed_before_discovery and not matched_session_ids[sess.id] and sess.status ~= "stopped" then
       local old_run = sess.run_id
-      if old_run then
-        journal.replay_run(old_run, { skip_save = true })
-      end
-      providers.on_session_stopped(sess)
-      sess.bufnr = nil
-      sess.job_id = nil
-      sess.attached_elsewhere = false
-      sess.uncertain_owner = false
-      status.transition(sess, "stopped", { ts = util.now() })
+      terminal.finalize_stopped(sess, {
+        exit_code = sess.last_exit_code,
+        error = sess.last_error,
+        skip_save = true,
+        replay = true,
+      })
       if old_run then
         table.insert(runs_to_prune, old_run)
       end
@@ -477,6 +450,18 @@ function M.audit(_opts)
   return reconcile(live, err, known_runs)
 end
 
+local function needs_client_map(live)
+  if type(live) ~= "table" then
+    return false
+  end
+  for _, tsess in ipairs(live) do
+    if (tonumber(tsess.attached) or 0) == 1 then
+      return true
+    end
+  end
+  return false
+end
+
 function M.audit_async(cb)
   audit_epoch = audit_epoch + 1
   local my_epoch = audit_epoch
@@ -487,12 +472,24 @@ function M.audit_async(cb)
       if cb then cb(nil, "superseded") end
       return
     end
+    if needs_client_map(live) then
+      tmux.list_all_clients(function(cmap)
+        if my_epoch ~= audit_epoch then
+          if cb then cb(nil, "superseded") end
+          return
+        end
+        local res, rerr = reconcile(live, err, known_runs, cmap)
+        if cb then cb(res, rerr) end
+      end)
+      return
+    end
     local res, rerr = reconcile(live, err, known_runs)
     if cb then cb(res, rerr) end
   end)
 end
 
 function M.stop_poll_timer()
+  audit_epoch = audit_epoch + 1
   if poll_timer then
     pcall(function()
       poll_timer:stop()
@@ -500,7 +497,9 @@ function M.stop_poll_timer()
     end)
     poll_timer = nil
   end
+  poll_interval_ms = nil
   poll_in_flight = false
+  poll_backoff_until = 0
 end
 
 function M.start_poll_timer()
@@ -509,16 +508,20 @@ function M.start_poll_timer()
     M.stop_poll_timer()
     return false
   end
-  if poll_timer then
+  if poll_timer and poll_interval_ms == ms then
     return true
+  end
+  if poll_timer then
+    M.stop_poll_timer()
   end
   local handle = vim.uv.new_timer()
   if not handle then
     return false
   end
   poll_timer = handle
+  poll_interval_ms = ms
   handle:start(ms, ms, vim.schedule_wrap(function()
-    if poll_in_flight or vim.uv.now() < poll_backoff_until then
+    if poll_timer ~= handle or poll_in_flight or vim.uv.now() < poll_backoff_until then
       return
     end
     poll_in_flight = true
@@ -527,8 +530,11 @@ function M.start_poll_timer()
     pcall(store.refresh)
     local known_runs = snapshot_known_runs()
     tmux.list_sessions(function(live, err)
-      poll_in_flight = false
+      if poll_timer ~= handle then
+        return
+      end
       if my_epoch ~= audit_epoch then
+        poll_in_flight = false
         return
       end
       if live then
@@ -536,10 +542,39 @@ function M.start_poll_timer()
       else
         poll_backoff_until = vim.uv.now() + (ms * 4)
       end
+      if needs_client_map(live) then
+        tmux.list_all_clients(function(cmap)
+          if poll_timer ~= handle then
+            return
+          end
+          poll_in_flight = false
+          if my_epoch ~= audit_epoch then
+            return
+          end
+          reconcile(live, err, known_runs, cmap)
+        end)
+        return
+      end
+      poll_in_flight = false
       reconcile(live, err, known_runs)
     end)
   end))
   return true
+end
+
+function M.reconfigure_poll_timer()
+  if poll_timer then
+    M.start_poll_timer()
+  end
+end
+
+function M.reset()
+  M.stop_poll_timer()
+  M.close()
+  confirm_fn = nil
+  space_picker_fn = nil
+  last_audit_entries = {}
+  stdin_read = false
 end
 
 function M.last_entries()
@@ -614,9 +649,30 @@ render_review = function()
     table.insert(lines, "[Enter] Apply   [R] Retry           [Esc] Decide later")
   end
 
+  local prev_cursor_key = nil
+  if current_win and vim.api.nvim_win_is_valid(current_win) then
+    local cur_row = vim.api.nvim_win_get_cursor(current_win)[1]
+    if review_rows[cur_row] then
+      prev_cursor_key = entry_action_key(review_rows[cur_row])
+    end
+  end
+
   vim.bo[current_buf].modifiable = true
   vim.api.nvim_buf_set_lines(current_buf, 0, -1, false, lines)
   vim.bo[current_buf].modifiable = false
+
+  if current_win and vim.api.nvim_win_is_valid(current_win) then
+    local target_h = math.min(math.max(#lines, 6), math.max(8, vim.o.lines - 6))
+    pcall(vim.api.nvim_win_set_height, current_win, target_h)
+    if prev_cursor_key then
+      for r, entry in pairs(review_rows) do
+        if entry_action_key(entry) == prev_cursor_key then
+          pcall(vim.api.nvim_win_set_cursor, current_win, { r, 0 })
+          break
+        end
+      end
+    end
+  end
 end
 
 local function reconnect_unmatched(entry, target_space)
@@ -624,7 +680,11 @@ local function reconnect_unmatched(entry, target_space)
     return false
   end
   local sid = (entry.session_id and entry.session_id ~= "") and entry.session_id or util.new_id("s")
-  local run_id = (entry.run_id and entry.run_id ~= "") and entry.run_id or util.new_id("r")
+  if store.get_session(sid) ~= nil then
+    sid = util.new_id("s")
+  end
+  local needs_new_run_id = (not entry.run_id or entry.run_id == "")
+  local run_id = needs_new_run_id and util.new_id("r") or entry.run_id
   -- Atomically claim ownership tags on tmux server before mutating local state
   local claimed, claim_err = tmux.claim_session_guarded({
     name = entry.name,
@@ -633,40 +693,30 @@ local function reconnect_unmatched(entry, target_space)
     old_space_id = entry.space_id or "",
     new_session_id = sid,
     new_space_id = target_space.id,
+    new_run_id = needs_new_run_id and run_id or nil,
   })
   if not claimed then
     vim.notify("womni: cannot reconnect " .. tostring(entry.name) .. ": " .. tostring(claim_err), vim.log.levels.WARN)
     return false
   end
-  local sess = store.get_session(sid)
-  if not sess then
-    sess = store.add_session({
-      id = sid,
-      run_id = run_id,
-      space_id = target_space.id,
-      provider = entry.provider,
-      cwd = entry.cwd,
-      tmux_session = entry.name,
-      term_title = entry.pane_title,
-      status = (entry.provider == "shell") and "idle" or "unknown",
-    })
-  else
-    sess.space_id = target_space.id
-    sess.tmux_session = entry.name
-    if sess.run_id ~= run_id then
-      sess.run_id = run_id
-      sess.seen_event_ids = {}
-      sess.journal_offset = 0
-    end
-    if entry.pane_title and entry.pane_title ~= "" then
-      sess.term_title = entry.pane_title
-    end
+  local sess = store.add_session({
+    id = sid,
+    run_id = run_id,
+    space_id = target_space.id,
+    provider = entry.provider,
+    cwd = entry.cwd,
+    tmux_session = entry.name,
+    term_title = nil,
+    status = (entry.provider == "shell") and "idle" or "unknown",
+  })
+  if entry.pane_title and entry.pane_title ~= "" and not util.is_hostname_title(entry.pane_title) then
+    sess.term_title = providers.normalize_title(sess, entry.pane_title)
   end
   if entry.last_state and entry.last_state ~= "unknown" then
-    status.transition(sess, entry.last_state, { ts = entry.created or util.now() })
+    status.transition(sess, entry.last_state, { ts = entry.created or util.now(), silent = true })
   end
-  if entry.pane_title and entry.pane_title ~= "" then
-    providers.apply_title(sess, entry.pane_title)
+  if entry.pane_title and entry.pane_title ~= "" and not util.is_hostname_title(entry.pane_title) then
+    providers.apply_title(sess, entry.pane_title, { silent = true })
   end
   -- Remove from unmatched list
   local remaining = {}
@@ -678,10 +728,13 @@ local function reconnect_unmatched(entry, target_space)
   store.state.unmatched = remaining
   store.save()
   if sess.run_id then
-    journal.replay_run(sess.run_id, { skip_save = true })
+    journal.replay_run(sess.run_id, { skip_save = true, silent = true })
   end
   providers.on_session_live(sess, { seek_eof = true })
-  terminal.attach_session(sess)
+  local buf, aerr = terminal.attach_session(sess)
+  if not buf and aerr then
+    vim.notify("womni: failed to attach reconnected session " .. tostring(entry.name) .. ": " .. tostring(aerr), vim.log.levels.WARN)
+  end
   store.save()
   store.notify()
   return true
@@ -723,33 +776,26 @@ function M.reap_targets(targets)
       table.insert(skipped, { target = t, reason = "ownership changed" })
     elseif (t.run_id or "") ~= (live.run_id or "") then
       table.insert(skipped, { target = t, reason = "run_id changed" })
+    elseif (t.session_id or "") ~= (live.session_id or "") or (t.space_id or "") ~= (live.space_id or "") then
+      table.insert(skipped, { target = t, reason = "session identity changed" })
     elseif (live.attached or 0) > 0 then
       table.insert(skipped, { target = t, reason = "attached elsewhere" })
     else
       local ok, kerr = tmux.kill_session_guarded({
         name = t.name,
-        run_id = live.run_id or "",
-        session_id = live.session_id or "",
-        space_id = live.space_id or "",
+        run_id = t.run_id or "",
+        session_id = t.session_id or "",
+        space_id = t.space_id or "",
         attached = live.attached or 0,
         client = live.attached_list,
         pane_dead = live.pane_dead,
       })
       if ok then
-        local saved = t.session_id and store.get_session(t.session_id) or nil
+        local saved = (t.session_id and t.session_id ~= "") and store.get_session(t.session_id) or nil
         if saved then
-          if saved.run_id then
-            journal.replay_run(saved.run_id, { skip_save = true })
-          end
-          providers.on_session_stopped(saved)
-          -- Preserve saved conversation references (native_id)
-          saved.bufnr = nil
-          saved.job_id = nil
-          status.transition(saved, "stopped", { ts = util.now() })
-          store.save()
-          if saved.run_id then
-            journal.prune_run(saved.run_id)
-          end
+          terminal.finalize_stopped(saved, { exit_code = 0, error = nil })
+        elseif t.run_id and t.run_id ~= "" then
+          journal.prune_run(t.run_id)
         end
         table.insert(reaped, t)
       else
@@ -785,6 +831,9 @@ function M.apply_actions(entries)
     result.reaped = r.reaped
     result.skipped = r.skipped
     result.cancelled = r.cancelled
+    if r.cancelled then
+      return result
+    end
   end
 
   -- Close Review float before opening/attaching sessions or launching Space picker
@@ -851,10 +900,10 @@ end
 
 function M.open(opts)
   opts = opts or {}
+  M.close()
   if not opts.skip_audit then
     M.audit()
   end
-  M.close()
 
   local buf = vim.api.nvim_create_buf(false, true)
   vim.bo[buf].buftype = "nofile"
@@ -883,7 +932,7 @@ function M.open(opts)
     title_pos = "center",
   })
   current_win = win
-  vim.wo[win].cursorline = true
+  vim.wo[win][0].cursorline = true
 
   -- Pre-select target row if requested
   local initial_row = nil
@@ -920,6 +969,9 @@ function M.open(opts)
   end
 
   map("r", function()
+    if store.state.audit_stale then
+      return
+    end
     local e = cur_entry()
     if e and not e.readonly and not e.pane_dead then
       e.action = "reconnect"
@@ -930,6 +982,9 @@ function M.open(opts)
   end, "Mark Reconnect")
 
   map("l", function()
+    if store.state.audit_stale then
+      return
+    end
     local e = cur_entry()
     if e and not e.readonly then
       e.action = "leave"
@@ -940,6 +995,9 @@ function M.open(opts)
   end, "Mark Leave running")
 
   map("x", function()
+    if store.state.audit_stale then
+      return
+    end
     local e = cur_entry()
     if e and not e.readonly then
       e.action = "reap"
@@ -955,6 +1013,9 @@ function M.open(opts)
   end, "Retry audit")
 
   map("<CR>", function()
+    if store.state.audit_stale then
+      return
+    end
     M.apply_actions(last_audit_entries)
   end, "Apply actions")
 

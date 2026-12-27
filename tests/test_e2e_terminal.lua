@@ -105,7 +105,7 @@ H.test("right-click opens context popup with Rename option for Spaces and sessio
     if item.kind == "space" and item.id == sp.id then sp_row = idx end
     if item.kind == "session" then sess_row = idx end
   end
-  H.assert_false(sidebar.has_right_clickable_row(header_row), "header not right-clickable")
+  H.assert_true(sidebar.has_right_clickable_row(header_row), "header opens sidebar menu on right-click")
   H.assert_true(sidebar.has_right_clickable_row(sp_row), "space row right-clickable")
   H.assert_true(sidebar.has_right_clickable_row(sess_row), "session row right-clickable")
 
@@ -572,5 +572,79 @@ if vim.fn.executable("tmux") == 1 then
     end
   end)
 end
+
+H.test("wave 3 async list_all_clients resolves sole client ownership in audit_async", function()
+  local env_w3 = H.new_temp_env()
+  local ctx_w3 = H.setup_fresh_womni(env_w3)
+  local sp = spaces.create_space("async-cl", env_w3.space_a)
+  local s1 = terminal.start_session({ space = sp, provider = "codex" })
+  terminal.set_jobpid(function() return 4242 end)
+  ctx_w3.mock_server.sessions[s1.tmux_session].attached = 1
+  ctx_w3.mock_server.sessions[s1.tmux_session].clients = { { pid = 4242, name = "/dev/pts/7" } }
+
+  local cmap_out = nil
+  tmux.list_all_clients(function(cmap)
+    cmap_out = cmap
+  end)
+  H.assert_true(vim.wait(1000, function() return cmap_out ~= nil end, 10), "list_all_clients callback fired")
+  H.assert_true(cmap_out[s1.tmux_session] ~= nil and cmap_out[s1.tmux_session][1].pid == 4242, "global client map populated")
+
+  local done = false
+  review.audit_async(function() done = true end)
+  H.assert_true(vim.wait(1000, function() return done end, 10), "audit_async completed with clients_map")
+  H.assert_false(s1.attached_elsewhere, "own sole client recognized asynchronously")
+
+  ctx_w3.mock_server.sessions[s1.tmux_session].clients = { { pid = 9999, name = "/dev/pts/9" } }
+  done = false
+  review.audit_async(function() done = true end)
+  H.assert_true(vim.wait(1000, function() return done end, 10), "second audit_async completed")
+  H.assert_true(s1.attached_elsewhere, "foreign client marked attached_elsewhere asynchronously")
+end)
+
+H.test("Copilot initial transitions and delayed events.jsonl directory watch retry", function()
+  local env_i = H.new_temp_env()
+  H.setup_fresh_womni(env_i)
+  local sp = spaces.create_space("cop-init", env_i.space_a)
+  local copilot = require("womni.providers.copilot")
+  local providers = require("womni.providers")
+  local util = require("womni.util")
+
+  local sess = terminal.start_session({ space = sp, provider = "copilot" })
+  H.assert_eq(sess.status, "initial", "fresh Copilot starts in initial")
+
+  -- OSC 9;4;3 moves initial -> working
+  terminal.handle_term_request(sess.bufnr, "\27]9;4;3;0\7")
+  H.assert_eq(sess.status, "working", "OSC 9;4;3 transitions initial -> working")
+
+  -- SessionStart hook transitions initial -> idle
+  sess.status = "initial"
+  providers.apply_event(sess, { event = "SessionStart", run_id = sess.run_id, ts = 1778382500 })
+  H.assert_eq(sess.status, "idle", "Copilot SessionStart hook transitions initial -> idle")
+
+  -- Delayed directory creation still gets picked up by watch_session retry timer
+  copilot.stop_watch(sess.id)
+  sess.status = "initial"
+  sess.copilot_events_offset = nil
+  local started_watch = copilot.watch_session(sess, { retry_until_created = true })
+  H.assert_false(started_watch, "watch initially waits while directory missing")
+
+  local dir = vim.fs.joinpath(env_i.copilot_dir, sess.native_id)
+  local ev_path = vim.fs.joinpath(dir, "events.jsonl")
+  local timer = vim.uv.new_timer()
+  timer:start(450, 0, vim.schedule_wrap(function()
+    vim.fn.mkdir(dir, "p")
+    util.atomic_write_file(ev_path, vim.json.encode({
+      type = "session.start",
+      timestamp = "2026-05-10T03:07:20.000Z",
+      data = { sessionId = sess.native_id },
+    }) .. "\n")
+    pcall(function() timer:stop(); timer:close() end)
+  end))
+
+  H.assert_true(vim.wait(3000, function()
+    return sess.status == "idle"
+  end, 25), "delayed session.start picked up via retry watcher")
+  copilot.stop_watch(sess.id)
+end)
 
 H.summary("test_e2e_terminal")

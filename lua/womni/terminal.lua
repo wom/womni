@@ -38,7 +38,7 @@ local function get_jobpid(job_id)
   return nil
 end
 
-function M.is_our_sole_client(sess, tmux_name, attached_count)
+function M.is_our_sole_client(sess, tmux_name, attached_count, clients_override)
   if (attached_count or 0) ~= 1 then
     return false, nil
   end
@@ -49,7 +49,10 @@ function M.is_our_sole_client(sess, tmux_name, attached_count)
   if not my_pid then
     return false, nil
   end
-  local clients = tmux.list_clients(tmux_name or sess.tmux_session)
+  local clients = clients_override
+  if clients == nil then
+    clients = tmux.list_clients(tmux_name or sess.tmux_session)
+  end
   if not clients or #clients ~= 1 then
     return false, nil
   end
@@ -183,6 +186,10 @@ function M.sync_buf_title(bufnr)
   end
   local t = vim.b[bufnr].term_title
   if type(t) == "string" then
+    local buf_name = vim.api.nvim_buf_get_name(bufnr)
+    if vim.startswith(t, "term://") or (buf_name ~= "" and t == buf_name) then
+      return false
+    end
     local norm = nil
     if t ~= "" and not util.is_hostname_title(t) then
       norm = providers.normalize_title(sess, t)
@@ -198,12 +205,13 @@ function M.sync_buf_title(bufnr)
   return false
 end
 
-local function mark_stopped(sess, opts)
+function M.finalize_stopped(sess, opts)
   opts = opts or {}
+  local old_buf = opts.old_buf or sess.bufnr
   local old_run_id = sess.run_id
   -- Replay any unread journal events BEFORE stopping and pruning (preserves native_id!)
-  if old_run_id then
-    journal.replay_run(old_run_id, { skip_save = true })
+  if old_run_id and opts.replay ~= false then
+    journal.replay_run(old_run_id, { skip_save = true, silent = true, stopping = true })
   end
   providers.on_session_stopped(sess)
   sess.active_provider = nil
@@ -213,16 +221,28 @@ local function mark_stopped(sess, opts)
   sess.uncertain_owner = false
   sess.last_exit_code = opts.exit_code
   sess.last_error = opts.error
-  status.transition(sess, "stopped", { ts = util.now() })
-  local saved_ok, save_err = store.save()
-  if saved_ok and old_run_id then
-    journal.prune_run(old_run_id)
+  status.transition(sess, "stopped", { ts = util.now(), silent = true })
+  if not opts.skip_replace_buf then
+    replace_dead_session_buf(sess, old_buf)
+  end
+  local saved_ok, save_err = true, nil
+  if not opts.skip_save then
+    saved_ok, save_err = store.save()
+    if saved_ok and old_run_id then
+      journal.prune_run(old_run_id)
+    end
   end
   if sess.placeholder_bufnr and vim.api.nvim_buf_is_valid(sess.placeholder_bufnr) then
     spaces.render_placeholder(sess)
   end
-  store.notify()
+  if not opts.skip_save then
+    store.notify()
+  end
   return saved_ok, save_err
+end
+
+local function mark_stopped(sess, opts)
+  return M.finalize_stopped(sess, opts)
 end
 
 function M.handle_client_exit(session_id, _exit_code, opts)
@@ -292,12 +312,13 @@ function M.handle_client_exit(session_id, _exit_code, opts)
       pane_dead = true,
     })
     if not killed then
+      sess.bufnr = nil
+      sess.job_id = nil
+      store.notify()
       vim.notify("womni: failed to clean up crashed session: " .. tostring(kerr), vim.log.levels.WARN)
       return
     end
-    local old_buf = sess.bufnr
-    local ok_save, save_err = mark_stopped(sess, { exit_code = info.pane_dead_status, error = trimmed })
-    replace_dead_session_buf(sess, old_buf)
+    local ok_save, save_err = M.finalize_stopped(sess, { exit_code = info.pane_dead_status, error = trimmed })
     if not ok_save then
       vim.notify("womni: failed to save crashed session state: " .. tostring(save_err), vim.log.levels.ERROR)
     end
@@ -309,10 +330,19 @@ function M.handle_client_exit(session_id, _exit_code, opts)
   end
 
   -- Session is still alive (client detached)
+  local old_buf = sess.bufnr
   sess.bufnr = nil
   sess.job_id = nil
+  if old_buf and vim.api.nvim_buf_is_valid(old_buf) then
+    for _, win in ipairs(vim.api.nvim_list_wins()) do
+      if vim.api.nvim_win_is_valid(win) and vim.api.nvim_win_get_buf(win) == old_buf then
+        pcall(vim.api.nvim_win_set_buf, win, require("womni.splash").create_buf())
+      end
+    end
+    pcall(vim.api.nvim_buf_delete, old_buf, { force = true })
+  end
   if info.pane_title and info.pane_title ~= "" and not util.is_hostname_title(info.pane_title) then
-    sess.term_title = info.pane_title
+    sess.term_title = providers.normalize_title(sess, info.pane_title)
     providers.apply_title(sess, info.pane_title)
   end
   local ok_save, save_err = store.save()
@@ -448,7 +478,7 @@ function M.start_session(opts)
     label = opts.label,
     cwd = cwd,
     tmux_session = tmux_name,
-    status = (provider == "shell") and "idle" or "unknown",
+    status = (provider == "shell") and "idle" or "initial",
   })
   store.save()
 
@@ -539,7 +569,10 @@ function M.resume_session(sess, opts)
   elseif sess.native_id and sess.native_id ~= "" then
     cmd, cmd_err = providers.resume_cmd(sess.provider, sess.native_id, { cmd = sess.custom_cmd })
   else
-    cmd = providers.launch_cmd(sess.provider, { cmd = sess.custom_cmd })
+    if sess.provider == "copilot" and not sess.custom_cmd then
+      sess.native_id = util.new_uuid()
+    end
+    cmd = providers.launch_cmd(sess.provider, { cmd = sess.custom_cmd, session_id = sess.native_id })
   end
   if not cmd then
     sess.last_error = cmd_err or "unable to build resume command"
@@ -558,9 +591,13 @@ function M.resume_session(sess, opts)
   sess.tmux_session = new_tmux_name
   sess.seen_event_ids = {}
   sess.journal_offset = 0
+  sess.pending_requests = nil
+  sess.active_request_id = nil
+  sess.active_provider = nil
+  sess.copilot_events_offset = nil
   sess.last_error = nil
   sess.last_exit_code = nil
-  sess.status = (sess.provider == "shell") and "idle" or "unknown"
+  sess.status = (sess.provider == "shell") and "idle" or "initial"
   sess.updated_at = util.now()
   store.save()
 
@@ -583,7 +620,7 @@ function M.resume_session(sess, opts)
   end
 
   journal.replay_run(sess.run_id)
-  providers.on_session_live(sess)
+  providers.on_session_live(sess, { seek_eof = true, reset_offset = true, retry_until_created = true })
   local _, attach_err = attach_into_buffer(sess, opts)
   if attach_err then
     return false, attach_err
@@ -649,10 +686,7 @@ function M.stop_session(sess)
       return false, err
     end
   end
-  if sess.bufnr and vim.api.nvim_buf_is_valid(sess.bufnr) then
-    pcall(vim.api.nvim_buf_delete, sess.bufnr, { force = true })
-  end
-  local saved_ok, save_err = mark_stopped(sess, { exit_code = 0, error = nil })
+  local saved_ok, save_err = M.finalize_stopped(sess, { exit_code = 0, error = nil })
   if not saved_ok then
     return false, save_err
   end

@@ -692,4 +692,217 @@ H.test("notifications fire on needs_you/done transitions and window title follow
   notify.set_ui_send_fn(nil)
 end)
 
+H.test("wave 1 security: util safety, titlestring escaping/restore/DCS, womni-report, and hooks hardening", function()
+  local config = require("womni.config")
+  local notify = require("womni.notify")
+  local env_w1 = H.new_temp_env()
+  H.setup_fresh_womni(env_w1)
+
+  -- 1. util.normalize_dir does not evaluate backticks or expand globs
+  local backtick_path = "/tmp/`echo PWNED`"
+  H.assert_eq(util.normalize_dir(backtick_path), backtick_path, "normalize_dir does not execute backticks")
+  local glob_path = env_w1.base .. "/*"
+  H.assert_eq(util.normalize_dir(glob_path), glob_path, "normalize_dir does not expand globs")
+
+  -- 2. util.ensure_dir returns (false, err) instead of throwing on a blocking regular file
+  local blocker = vim.fs.joinpath(env_w1.base, "blocker-file")
+  util.atomic_write_file(blocker, "hi")
+  local ok_ed, err_ed = util.ensure_dir(blocker)
+  H.assert_false(ok_ed, "ensure_dir fails cleanly on regular file")
+  H.assert_true(type(err_ed) == "string" and err_ed ~= "", "ensure_dir returns error message")
+
+  -- 3. util.parse_iso_ts respects non-UTC timezone offsets
+  local ts_utc = util.parse_iso_ts("2026-01-01T12:00:00Z")
+  local ts_plus = util.parse_iso_ts("2026-01-01T14:00:00+02:00")
+  local ts_minus = util.parse_iso_ts("2026-01-01T07:00:00-0500")
+  H.assert_eq(ts_plus, ts_utc, "+02:00 offset converted to UTC")
+  H.assert_eq(ts_minus, ts_utc, "-0500 offset converted to UTC")
+
+  -- 4. notify.update_window_title escapes %, restores original on empty spaces, and wraps OSC 9 in tmux DCS
+  local prev_title = vim.o.title
+  local prev_titlestring = vim.o.titlestring
+  vim.o.title = false
+  vim.o.titlestring = "orig-title"
+  notify.reset()
+  config.get().window_title = true
+  local sp_pct = spaces.create_space("foo%{1+1}", env_w1.space_a)
+  notify.update_window_title()
+  H.assert_eq(vim.o.titlestring, "womni · foo%%{1+1}", "titlestring escapes %")
+  store.remove_space(sp_pct.id)
+  notify.update_window_title()
+  H.assert_eq(vim.o.title, false, "title option restored when last Space removed")
+  H.assert_eq(vim.o.titlestring, "orig-title", "titlestring restored when last Space removed")
+  vim.o.title = prev_title
+  vim.o.titlestring = prev_titlestring
+
+  local osc_out = {}
+  notify.set_ui_send_fn(function(seq) table.insert(osc_out, seq) end)
+  local prev_tmux = vim.env.TMUX
+  vim.env.TMUX = "/tmp/tmux-test,123,0"
+  local sp_t = spaces.create_space("dcs-sp", env_w1.space_a)
+  local st = terminal.start_session({ space = sp_t, provider = "codex" })
+  status.set_ui_focused(false)
+  status.transition(st, "working", { ts = 100 })
+  status.transition(st, "done", { ts = 101 })
+  vim.env.TMUX = prev_tmux
+  notify.set_ui_send_fn(nil)
+  H.assert_eq(#osc_out, 1, "OSC 9 sent under outer tmux")
+  H.assert_true(vim.startswith(osc_out[1], "\27Ptmux;\27\27]9;"), "OSC 9 wrapped in tmux DCS passthrough")
+  H.assert_true(vim.endswith(osc_out[1], "\7\27\\"), "DCS passthrough terminated cleanly")
+
+  -- 5. bin/womni-report rejects symlink journal target and drops non-scalar fields
+  local report_bin = config.get().reporter_path
+  local target_file = vim.fs.joinpath(env_w1.base, "victim.txt")
+  util.atomic_write_file(target_file, "SAFE")
+  local link_run = "symtest1"
+  local jdir = config.journal_dir()
+  util.ensure_dir(jdir)
+  vim.uv.fs_symlink(target_file, vim.fs.joinpath(jdir, link_run .. ".jsonl"))
+  local sym_res = vim.system({ report_bin, "--provider", "codex", "--event", "Stop" }, {
+    stdin = vim.json.encode({ session_id = "s1", tool_name = { nested = "secret" } }),
+    env = {
+      WOMNI_RUN_ID = link_run,
+      WOMNI_JOURNAL_DIR = jdir,
+      WOMNI_PROVIDER = "codex",
+      PATH = vim.env.PATH,
+    },
+    text = true,
+  }):wait()
+  H.assert_eq(sym_res.code, 0, "womni-report still exits 0 on symlink refusal")
+  H.assert_eq(vim.trim(sym_res.stdout or ""), "{}", "womni-report prints {} on symlink refusal")
+  H.assert_eq(util.read_file(target_file), "SAFE", "victim file untouched (O_NOFOLLOW)")
+
+  local ok_run = "scalartest1"
+  local ok_res = vim.system({ report_bin, "--provider", "copilot", "--event", "PreToolUse" }, {
+    stdin = vim.json.encode({ sessionId = "s2", toolName = { nested = "secret" }, cwd = env_w1.space_a }),
+    env = {
+      WOMNI_RUN_ID = ok_run,
+      WOMNI_JOURNAL_DIR = jdir,
+      WOMNI_PROVIDER = "copilot",
+      PATH = vim.env.PATH,
+    },
+    text = true,
+  }):wait()
+  H.assert_eq(ok_res.code, 0, "womni-report exits 0 on scalar test")
+  local jline = vim.trim(util.read_file(vim.fs.joinpath(jdir, ok_run .. ".jsonl")) or "")
+  local jrec = vim.json.decode(jline)
+  H.assert_eq(jrec.native_id, "s2", "scalar native_id preserved")
+  H.assert_eq(jrec.tool_name, nil, "dict tool_name dropped")
+
+  -- 6. hooks hardening: reject arrays, preserve dangling symlinks, preserve co-located user hooks, detect stale reporter_path
+  local arr_path = vim.fs.joinpath(env_w1.base, "arr-hooks.json")
+  util.atomic_write_file(arr_path, "[1, 2, 3]")
+  local ok_arr = hooks.setup_codex(arr_path)
+  H.assert_false(ok_arr, "setup_codex refuses JSON array")
+  H.assert_eq(util.read_file(arr_path), "[1, 2, 3]", "JSON array left untouched")
+
+  local dangle_target = vim.fs.joinpath(env_w1.base, "dotfiles", "codex-hooks.json")
+  local dangle_link = vim.fs.joinpath(env_w1.base, "codex-link.json")
+  vim.uv.fs_symlink(dangle_target, dangle_link)
+  local ok_dl = hooks.setup_codex(dangle_link)
+  H.assert_true(ok_dl, "setup_codex writes through dangling symlink")
+  local lst = vim.uv.fs_lstat(dangle_link)
+  H.assert_eq(lst and lst.type, "link", "dangling symlink preserved as link")
+  H.assert_true(util.file_exists(dangle_target), "target file created at symlink destination")
+
+  local shared_path = vim.fs.joinpath(env_w1.base, "shared-codex.json")
+  util.atomic_write_json(shared_path, {
+    hooks = {
+      Stop = {
+        {
+          matcher = "*",
+          hooks = {
+            { type = "command", command = "my-user-hook" },
+            { type = "command", command = "'/old/path/womni-report' --provider codex --event Stop" },
+          },
+        },
+      },
+    },
+  })
+  H.assert_true(hooks.setup_codex(shared_path), "setup_codex updates shared group")
+  local shared_data = util.read_json(shared_path)
+  local found_user = false
+  for _, grp in ipairs(shared_data.hooks.Stop) do
+    for _, h in ipairs(grp.hooks or {}) do
+      if h.command == "my-user-hook" then
+        found_user = true
+      end
+    end
+  end
+  H.assert_true(found_user, "co-located user hook preserved inside shared group")
+
+  config.get().hooks.codex_path = shared_path
+  local orig_rp = config.get().reporter_path
+  config.get().reporter_path = "/moved/elsewhere/womni-report"
+  H.assert_false(hooks.is_provider_installed("codex"), "stale reporter_path flagged as not installed")
+  config.get().reporter_path = orig_rp
+  H.assert_true(hooks.is_provider_installed("codex"), "matching reporter_path recognized as installed")
+end)
+
+H.test("wave 2 providers & runtime: codex parallel perms, shell revert/mismatch, term:// title, batch coalesce, read-only triage skip", function()
+  local config = require("womni.config")
+  local notify = require("womni.notify")
+  local journal = require("womni.journal")
+  local providers = require("womni.providers")
+  local env_w2 = H.new_temp_env()
+  H.setup_fresh_womni(env_w2)
+  local sp = spaces.create_space("w2-rt", env_w2.space_a)
+
+  -- 1. Codex parallel PermissionRequest isn't cleared by unrelated PreToolUse or other PostToolUse
+  local s_cx = terminal.start_session({ space = sp, provider = "codex" })
+  providers.apply_event(s_cx, { run_id = s_cx.run_id, event = "PermissionRequest", request_id = "reqA", tool_name = "bash", ts = 10 })
+  providers.apply_event(s_cx, { run_id = s_cx.run_id, event = "PreToolUse", request_id = "reqB", ts = 11 })
+  H.assert_eq(s_cx.status, "needs_you", "unrelated PreToolUse does not clear Codex needs_you")
+  providers.apply_event(s_cx, { run_id = s_cx.run_id, event = "PostToolUse", request_id = "reqB", ts = 12 })
+  H.assert_eq(s_cx.status, "needs_you", "unrelated PostToolUse does not clear Codex needs_you")
+  providers.apply_event(s_cx, { run_id = s_cx.run_id, event = "PostToolUse", request_id = "reqA", ts = 13 })
+  H.assert_eq(s_cx.status, "working", "matching PostToolUse clears Codex needs_you")
+
+  -- 2. Shell-hosted agent ignores mismatched-provider SessionEnd, resets status on re-promotion, reverts to idle
+  local s_sh = terminal.start_session({ space = sp, provider = "shell" })
+  providers.apply_event(s_sh, { run_id = s_sh.run_id, provider = "agy", event = "PreToolUse", tool_name = "ask_question", ts = 20 })
+  H.assert_eq(s_sh.active_provider, "agy", "shell promoted to agy")
+  H.assert_eq(s_sh.status, "needs_you", "shell agy needs_you")
+  providers.apply_event(s_sh, { run_id = s_sh.run_id, provider = "copilot", event = "SessionEnd", ts = 21 })
+  H.assert_eq(s_sh.active_provider, "agy", "mismatched SessionEnd ignored")
+  H.assert_eq(s_sh.status, "needs_you", "status preserved on mismatched SessionEnd")
+  providers.apply_event(s_sh, { run_id = s_sh.run_id, provider = "codex", event = "SessionStart", ts = 22 })
+  H.assert_eq(s_sh.active_provider, "codex", "re-promoted to codex")
+  H.assert_eq(s_sh.status, "idle", "stale needs_you cleared on re-promotion")
+  providers.apply_event(s_sh, { run_id = s_sh.run_id, provider = "codex", event = "SessionEnd", ts = 23 })
+  H.assert_eq(s_sh.active_provider, nil, "SessionEnd demotes shell")
+  H.assert_eq(s_sh.status, "idle", "shell reverts to idle on SessionEnd")
+
+  -- 3. sync_buf_title ignores default term:// URI
+  s_cx.term_title = "Codex Real Title"
+  vim.b[s_cx.bufnr].term_title = "term:///tmp//123:tmux"
+  H.assert_false(terminal.sync_buf_title(s_cx.bufnr), "sync_buf_title ignores term:// URI")
+  H.assert_eq(s_cx.term_title, "Codex Real Title", "term_title unchanged")
+
+  -- 4. Multi-event journal batch resolving needs_you within same batch does not emit stale notification
+  local alerts = {}
+  notify.set_notify_fn(function(msg) table.insert(alerts, msg) end)
+  status.set_ui_focused(true)
+  local jpath = journal.journal_path(s_cx.run_id)
+  util.atomic_write_file(jpath, table.concat({
+    vim.json.encode({ event_id = "bc1", provider = "codex", run_id = s_cx.run_id, event = "PermissionRequest", request_id = "bx", ts = 30 }),
+    vim.json.encode({ event_id = "bc2", provider = "codex", run_id = s_cx.run_id, event = "PostToolUse", request_id = "bx", ts = 31 }),
+  }, "\n") .. "\n")
+  journal.replay_run(s_cx.run_id)
+  notify.set_notify_fn(nil)
+  H.assert_eq(#alerts, 0, "resolved mid-batch permission request emits no stale alert")
+  H.assert_eq(s_cx.status, "working", "final batch status is working")
+
+  -- 5. next_needs_you skips attached_elsewhere read-only sessions
+  local s_ro = terminal.start_session({ space = sp, provider = "copilot" })
+  s_ro.status = "needs_you"
+  s_ro.needs_you_since = 1
+  s_ro.attached_elsewhere = true
+  s_cx.status = "needs_you"
+  s_cx.needs_you_since = 50
+  s_cx.attached_elsewhere = false
+  local picked = status.next_needs_you()
+  H.assert_eq(picked and picked.id, s_cx.id, "triage skips attached_elsewhere session")
+end)
+
 H.summary("test_status_triage")

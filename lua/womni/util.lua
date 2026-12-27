@@ -58,7 +58,7 @@ function M.parse_iso_ts(str)
   if type(str) ~= "string" then
     return nil
   end
-  local y, m, d, H, Min, S = str:match("^(%d%d%d%d)%-(%d%d)%-(%d%d)[T ](%d%d):(%d%d):(%d%d)")
+  local y, m, d, H, Min, S, rest = str:match("^(%d%d%d%d)%-(%d%d)%-(%d%d)[T ](%d%d):(%d%d):(%d%d)(.*)$")
   if not y then
     return nil
   end
@@ -72,7 +72,20 @@ function M.parse_iso_ts(str)
   local doy = math.floor((153 * mp + 2) / 5) + d - 1
   local doe = yoe * 365 + math.floor(yoe / 4) - math.floor(yoe / 100) + doy
   local days = era * 146097 + doe - 719468
-  return days * 86400 + H * 3600 + Min * 60 + S
+  local ts = days * 86400 + H * 3600 + Min * 60 + S
+  if type(rest) == "string" and rest ~= "" then
+    local tz = rest:match("^%.?%d*(.*)$") or ""
+    local sign, tzh, tzm = tz:match("^([+-])(%d%d):?(%d%d)")
+    if sign then
+      local offset = (tonumber(tzh) * 3600 + tonumber(tzm) * 60)
+      if sign == "+" then
+        ts = ts - offset
+      else
+        ts = ts + offset
+      end
+    end
+  end
+  return ts
 end
 
 function M.format_age(ts, now_ts)
@@ -94,17 +107,16 @@ end
 
 function M.normalize_dir(path)
   if type(path) ~= "string" or path == "" then
-    return vim.fn.getcwd()
+    return vim.fs.normalize(vim.fn.getcwd())
   end
-  local expanded = vim.fn.expand(path)
-  if not vim.startswith(expanded, "/") then
-    expanded = vim.fn.fnamemodify(expanded, ":p")
+  local normalized = vim.fs.normalize(path)
+  if not vim.startswith(normalized, "/") then
+    normalized = vim.fs.normalize(vim.fs.abspath(normalized))
   end
-  local cleaned = vim.fs.normalize(expanded)
-  if #cleaned > 1 and cleaned:sub(-1) == "/" then
-    cleaned = cleaned:sub(1, -2)
+  if #normalized > 1 and normalized:sub(-1) == "/" then
+    normalized = normalized:sub(1, -2)
   end
-  return cleaned
+  return normalized
 end
 
 function M.short_dir(path)
@@ -151,12 +163,27 @@ function M.truncate_display(str, max_width)
   return out .. "…"
 end
 
-function M.ensure_dir(dir)
+function M.ensure_dir(dir, mode)
   if type(dir) ~= "string" or dir == "" then
     return false, "invalid directory"
   end
-  local ok = vim.fn.mkdir(dir, "p")
-  if ok ~= 1 and vim.fn.isdirectory(dir) ~= 1 then
+  local st = vim.uv.fs_stat(dir)
+  if st then
+    if st.type == "directory" then
+      return true, nil
+    end
+    return false, "path exists and is not a directory: " .. dir
+  end
+  local ok_call, res
+  if mode ~= nil then
+    ok_call, res = pcall(vim.fn.mkdir, dir, "p", mode)
+  else
+    ok_call, res = pcall(vim.fn.mkdir, dir, "p")
+  end
+  if not ok_call then
+    return false, "failed to create directory: " .. dir .. " (" .. tostring(res) .. ")"
+  end
+  if res ~= 1 and vim.fn.isdirectory(dir) ~= 1 then
     return false, "failed to create directory: " .. dir
   end
   return true, nil

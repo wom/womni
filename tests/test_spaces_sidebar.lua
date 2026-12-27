@@ -879,4 +879,427 @@ H.test("git branch/status badge, worktree create/group/open/delete, and fuzzy Go
   H.assert_true(git.branch_exists(sp.dir, "feat/wt"), "git branch preserved after deleting checkout")
 end)
 
+H.test("wave 1 windowing: vim.wo[win][0] preserves global options, splash restores sync, and lazy activation gates casual nvim", function()
+  local env_w1 = H.new_temp_env()
+  local womni = require("womni")
+  local splash = require("womni.splash")
+  H.setup_fresh_womni(env_w1)
+  womni.reset_activated()
+
+  -- Global options must remain untouched after opening sidebar and splash
+  vim.go.number = true
+  vim.go.relativenumber = true
+  vim.go.signcolumn = "yes"
+  vim.go.foldcolumn = "1"
+  vim.go.statuscolumn = "%l "
+  vim.go.winfixwidth = false
+  sidebar.open()
+  local sbuf = splash.create_buf()
+  local sp_win = vim.api.nvim_get_current_win()
+  vim.api.nvim_win_set_buf(sp_win, sbuf)
+  splash.apply_win_opts(sp_win)
+  H.assert_eq(vim.go.number, true, "global number preserved")
+  H.assert_eq(vim.go.relativenumber, true, "global relativenumber preserved")
+  H.assert_eq(vim.go.signcolumn, "yes", "global signcolumn preserved")
+  H.assert_eq(vim.go.foldcolumn, "1", "global foldcolumn preserved")
+  H.assert_eq(vim.go.statuscolumn, "%l ", "global statuscolumn preserved")
+  H.assert_eq(vim.go.winfixwidth, false, "global winfixwidth preserved")
+  H.assert_eq(vim.wo[sp_win][0].number, false, "splash window local number is false")
+
+  -- Leaving splash restores local opts synchronously (before next BufWinEnter/TermOpen)
+  local new_buf = vim.api.nvim_create_buf(false, true)
+  vim.api.nvim_win_set_buf(sp_win, new_buf)
+  H.assert_eq(vim.wo[sp_win][0].number, true, "splash restored local number synchronously")
+  H.assert_eq(vim.wo[sp_win][0].signcolumn, "yes", "splash restored local signcolumn synchronously")
+  H.assert_eq(vim.wo[sp_win][0].statuscolumn, "%l ", "splash restored local statuscolumn synchronously")
+  sidebar.close()
+
+  -- Casual nvim (unactivated) does not create/write state.json on VimLeavePre or hijack titlestring
+  local env_casual = H.new_temp_env()
+  H.setup_fresh_womni(env_casual)
+  womni.reset_activated()
+  local state_path = require("womni.config").store_path()
+  local orig_ts = vim.o.titlestring
+  vim.api.nvim_exec_autocmds("FocusGained", { group = "womni" })
+  vim.api.nvim_exec_autocmds("VimLeavePre", { group = "womni" })
+  H.assert_false(require("womni.util").file_exists(state_path), "casual VimLeavePre does not create state.json")
+  H.assert_eq(vim.o.titlestring, orig_ts, "casual FocusGained does not overwrite titlestring")
+end)
+
+H.test("wave 3 UI & perf: worktree cycles, working_since age, zoom preserves scratch buffer, dashboard splash, resize hitboxes", function()
+  local env_w3 = H.new_temp_env()
+  local ctx_w3 = H.setup_fresh_womni(env_w3)
+
+  -- 1. Dashboard tab reused for new Space is replaced with splash
+  local dash_buf = vim.api.nvim_create_buf(false, true)
+  vim.bo[dash_buf].buftype = "nofile"
+  vim.bo[dash_buf].filetype = "snacks_dashboard"
+  vim.api.nvim_win_set_buf(vim.api.nvim_get_current_win(), dash_buf)
+  local sp_dash = spaces.create_space("dash-sp", env_w3.space_a)
+  local mains_d = spaces.main_windows(sp_dash.tabpage)
+  H.assert_eq(vim.bo[vim.api.nvim_win_get_buf(mains_d[1])].filetype, "womni_splash", "dashboard replaced with womni splash")
+
+  -- 2. Worktree depth-2 & parent cycle Spaces are all rendered without dropping
+  local sp_c1 = spaces.create_space("wt-d1", env_w3.space_a, { parent_space_id = sp_dash.id, is_worktree = true })
+  local sp_c2 = spaces.create_space("wt-d2", env_w3.space_b, { parent_space_id = sp_c1.id, is_worktree = true })
+  local cyc_a = spaces.create_space("cyc-a", env_w3.space_a)
+  local cyc_b = spaces.create_space("cyc-b", env_w3.space_b, { parent_space_id = cyc_a.id })
+  cyc_a.parent_space_id = cyc_b.id
+  store.state.sidebar_view = "spaces"
+  sidebar.open()
+  sidebar.render()
+  local sb_txt = table.concat(vim.api.nvim_buf_get_lines(sidebar.get_bufnr(), 0, -1, false), "\n")
+  H.assert_contains(sb_txt, "wt-d2", "depth-2 worktree rendered")
+  H.assert_contains(sb_txt, "cyc-a", "cyclic Space A rendered")
+  H.assert_contains(sb_txt, "cyc-b", "cyclic Space B rendered")
+  cyc_a.parent_space_id = nil
+
+  -- 3. Agents view displays working_since age instead of constantly updated_at (<1m)
+  local s_wrk = terminal.start_session({ space = sp_dash, provider = "codex" })
+  s_wrk.status = "working"
+  s_wrk.working_since = 1700000000 - 300 -- 5m ago
+  s_wrk.updated_at = 1700000000 - 5 -- 5s ago
+  store.state.sidebar_view = "agents"
+  sidebar.render()
+  local sbuf = sidebar.get_bufnr()
+  local exts = vim.api.nvim_buf_get_extmarks(sbuf, -1, 0, -1, { details = true })
+  local found_5m = false
+  for _, e in ipairs(exts) do
+    local vt = e[4] and e[4].virt_text and e[4].virt_text[1] and e[4].virt_text[1][1] or ""
+    if vt:find("5m", 1, true) then
+      found_5m = true
+      break
+    end
+  end
+  H.assert_true(found_5m, "working agent displays working_since age (5m)")
+
+  -- 4. on_win_resized updates row_meta add_cols hitboxes
+  local sb_win = sidebar.find_win_in_tab(vim.api.nvim_get_current_tabpage())
+  store.state.sidebar_view = "spaces"
+  sidebar.render()
+  vim.api.nvim_win_set_width(sb_win, 44)
+  sidebar.on_win_resized()
+  local snap = sidebar.row_meta_snapshot()
+  local sp_row = nil
+  for _, m in ipairs(snap) do
+    if m.kind == "space" and m.id == sp_dash.id then
+      sp_row = m
+      break
+    end
+  end
+  H.assert_true(sp_row ~= nil and sp_row.add_cols[2] == 44, "on_win_resized re-rendered add_cols for new width")
+
+  -- 5. Zoom/unzoom preserves sibling non-file [No Name] buffer without destroying it
+  spaces.switch_space(sp_dash.id)
+  vim.cmd("rightbelow vsplit")
+  local sib_buf = vim.api.nvim_create_buf(false, true)
+  vim.api.nvim_buf_set_lines(sib_buf, 0, -1, false, { "KEEP ME SAFE" })
+  local sib_win = vim.api.nvim_get_current_win()
+  vim.api.nvim_win_set_buf(sib_win, sib_buf)
+  local ok_z = spaces.toggle_zoom(sp_dash, sib_win)
+  H.assert_true(ok_z, "zoom succeeded")
+  local ok_u = spaces.toggle_zoom(sp_dash)
+  H.assert_true(ok_u, "unzoom succeeded")
+  H.assert_true(vim.api.nvim_buf_is_valid(sib_buf), "sibling scratch buffer survived unzoom")
+  H.assert_eq(vim.api.nvim_buf_get_lines(sib_buf, 0, 1, false)[1], "KEEP ME SAFE", "sibling scratch content preserved")
+  sidebar.close()
+
+  -- 6. Restored file pane has buflisted == true
+  local test_file = vim.fs.joinpath(env_w3.space_a, "listed.txt")
+  require("womni.util").atomic_write_file(test_file, "hello\n")
+  sp_c2.layout = { type = "leaf", pane = { kind = "file", path = test_file } }
+  spaces.ensure_tabpage(sp_c2)
+  spaces.restore_layout(sp_c2)
+  local m2 = spaces.main_windows(sp_c2.tabpage)
+  H.assert_true(vim.bo[vim.api.nvim_win_get_buf(m2[1])].buflisted, "restored file pane is buflisted")
+
+  -- 7. Narrow terminal clamps floating menu dimensions safely
+  local orig_cols = vim.o.columns
+  vim.o.columns = 20
+  local mwin = menu.open_new_session(sp_dash.id)
+  H.assert_true(mwin ~= nil and vim.api.nvim_win_get_width(mwin) <= 18, "narrow terminal clamps action menu width")
+  menu.close()
+  vim.o.columns = orig_cols
+  local _ = ctx_w3
+end)
+
+H.test("sidebar defaults to Spaces, persists view over default_view, toggles via header click, and handles all right-clicks", function()
+  local config = require("womni.config")
+  local womni = require("womni")
+  H.assert_eq(config.defaults().default_view, "spaces", "default_view defaults to spaces")
+
+  local env_sv = H.new_temp_env()
+  H.setup_fresh_womni(env_sv)
+  local sp = spaces.create_space("my-repo", env_sv.space_a)
+  local s1 = terminal.start_session({ space = sp, provider = "agy" })
+  s1.status = "unknown"
+  store.state.sidebar_view = "spaces"
+  H.assert_true(store.save())
+
+  -- Re-loading persisted state with default_view = "agents" must keep saved "spaces"
+  store.reset()
+  womni.setup({ state_dir = env_sv.state_dir, default_view = "agents" })
+  H.assert_eq(store.state.sidebar_view, "spaces", "persisted sidebar_view wins over default_view")
+
+  sidebar.open()
+  sidebar.render()
+  local sb_win = sidebar.find_win_in_tab(vim.api.nvim_get_current_tabpage())
+  local buf = sidebar.get_bufnr()
+  local snap = sidebar.row_meta_snapshot()
+  H.assert_eq(snap[1].kind, "brand", "row 1 is brand header")
+  H.assert_eq(vim.api.nvim_buf_get_lines(buf, 0, 1, false)[1], "◈ womni", "brand text rendered")
+  H.assert_eq(snap[2].kind, "divider", "row 2 is brand divider")
+  local hdr_row, hdr
+  for idx, m in ipairs(snap) do
+    if m.kind == "header" then
+      hdr_row, hdr = idx, m
+      break
+    end
+  end
+  H.assert_true(hdr ~= nil and hdr_row == 3, "row 3 is Spaces header")
+  H.assert_true(hdr.switch_cols ~= nil, "Spaces header exposes switch_cols")
+  H.assert_true(sidebar.has_clickable_row(hdr_row, hdr.switch_cols[1]), "header view toggle is clickable")
+
+  -- Clicking brand row opens main menu; right-side shows <M-a> when quiet
+  local ns = vim.api.nvim_create_namespace("womni_sidebar")
+  local function first_virt_text(row0)
+    local ems = vim.api.nvim_buf_get_extmarks(buf, ns, { row0, 0 }, { row0, -1 }, { details = true })
+    for _, em in ipairs(ems) do
+      if em[4] and em[4].virt_text and em[4].virt_text[1] then
+        return em[4].virt_text[1]
+      end
+    end
+    return nil
+  end
+  local brand_vt = first_virt_text(0)
+  H.assert_true(brand_vt ~= nil and brand_vt[1] == "<M-a>", "brand row shows <M-a> hint when quiet")
+  H.assert_true(sidebar.has_clickable_row(1), "brand row is clickable")
+  H.assert_true(sidebar.activate_line(sb_win, 1), "clicked brand row")
+  H.assert_true(menu.is_open(), "brand row opened main menu")
+  menu.close()
+
+  -- When an agent needs attention, brand row flips to attention badge
+  local reloaded_s1 = store.get_session(s1.id)
+  H.assert_true(reloaded_s1 ~= nil, "reloaded session exists")
+  reloaded_s1.status = "needs_you"
+  sidebar.render()
+  local brand_vt_ny = first_virt_text(0)
+  H.assert_true(brand_vt_ny ~= nil and brand_vt_ny[1]:find("! 1", 1, true) ~= nil, "brand row shows ! 1 when needs_you")
+  H.assert_eq(brand_vt_ny[2], "WomniNeedsYou", "brand badge highlighted WomniNeedsYou")
+  reloaded_s1.status = "unknown"
+  sidebar.render()
+
+  -- Clicking "Agents" in header toggles to Agents view (brand bar still present)
+  H.assert_true(sidebar.activate_line(sb_win, hdr_row, hdr.switch_cols[1]), "clicked header toggle")
+  H.assert_eq(store.state.sidebar_view, "agents", "switched to agents view")
+  H.assert_eq(sidebar.row_meta_snapshot()[1].kind, "brand", "brand bar present in agents view")
+
+  -- Right-clicking status group row (e.g. Unknown 1) opens Womni Sidebar menu instead of leaking
+  local grp_row = nil
+  for idx, m in ipairs(sidebar.row_meta_snapshot()) do
+    if m.kind == "status_group" then
+      grp_row = idx
+      break
+    end
+  end
+  H.assert_true(grp_row ~= nil, "status_group row present in agents view")
+  H.assert_true(sidebar.has_right_clickable_row(grp_row), "status_group is right-clickable")
+  H.assert_true(sidebar.right_click_line(sb_win, grp_row), "right_click_line handled status_group")
+  local mtxt = table.concat(vim.api.nvim_buf_get_lines(vim.api.nvim_get_current_buf(), 0, -1, false), "\n")
+  H.assert_contains(mtxt, "Switch to Spaces view", "sidebar menu offers view switch")
+  H.assert_contains(mtxt, "New space", "sidebar menu offers new space")
+  H.assert_contains(mtxt, "Collapse group", "group right-click offers collapse")
+  menu.close()
+
+  -- Right-clicking blank line below rows also opens Sidebar menu
+  H.assert_true(sidebar.right_click_line(sb_win, 99), "blank area right-click handled")
+  local btxt = table.concat(vim.api.nvim_buf_get_lines(vim.api.nvim_get_current_buf(), 0, -1, false), "\n")
+  H.assert_contains(btxt, "Switch to Spaces view", "blank right-click opens sidebar menu")
+  menu.close()
+
+  -- Clicking "Spaces" in Agents header switches back to Spaces
+  local hdr_a_row, hdr_a
+  for idx, m in ipairs(sidebar.row_meta_snapshot()) do
+    if m.kind == "header" then
+      hdr_a_row, hdr_a = idx, m
+      break
+    end
+  end
+  H.assert_true(hdr_a ~= nil, "Agents header found")
+  H.assert_true(sidebar.activate_line(sb_win, hdr_a_row, hdr_a.switch_cols[1]), "clicked Agents->Spaces toggle")
+  H.assert_eq(store.state.sidebar_view, "spaces", "switched back to spaces view")
+  sidebar.close()
+end)
+
+H.test("combined Spaces-top and bottom-anchored Agents sidebar layout, collapse, persistence, and activation", function()
+  local womni = require("womni")
+  local env_cb = H.new_temp_env()
+  H.setup_fresh_womni(env_cb)
+  store.state.sidebar_view = "spaces"
+  sidebar.open()
+  sidebar.render()
+
+  -- 1. Empty state (0 Spaces, 0 Agents) still renders bottom Agents 0 + No active agents
+  local sb_win = sidebar.find_win_in_tab(vim.api.nvim_get_current_tabpage())
+  local buf = sidebar.get_bufnr()
+  local empty_txt = table.concat(vim.api.nvim_buf_get_lines(buf, 0, -1, false), "\n")
+  H.assert_contains(empty_txt, "[+] New space", "0-space prompt rendered")
+  H.assert_contains(empty_txt, "Agents 0", "bottom Agents 0 header rendered with 0 spaces")
+  H.assert_contains(empty_txt, "No active agents", "empty agents hint rendered below divider")
+
+  -- 2. Spaces at top, horizontal divider, live Agents at bottom (excluding Shell)
+  local sp = spaces.create_space("my-repo", env_cb.space_a)
+  local s_shell = terminal.start_session({ space = sp, provider = "shell" })
+  local s_agy = terminal.start_session({ space = sp, provider = "agy" })
+  s_agy.status = "needs_you"
+  s_agy.needs_you_since = 1700000001
+  sidebar.render()
+
+  local lines = vim.api.nvim_buf_get_lines(buf, 0, -1, false)
+  local snap = sidebar.row_meta_snapshot()
+  local sp_row, div_row, sec_row, top_sess_row, bot_sess_row
+  for idx, m in ipairs(snap) do
+    if m.kind == "space" and m.id == sp.id then sp_row = idx end
+    if m.kind == "divider" then div_row = idx end
+    if m.kind == "agents_section" then sec_row = idx end
+    if m.kind == "session" and m.id == s_agy.id then
+      if m.key == "session:" .. s_agy.id then
+        top_sess_row = idx
+      elseif m.key == "agent_pane:session:" .. s_agy.id then
+        bot_sess_row = idx
+      end
+    end
+  end
+  H.assert_true(sp_row ~= nil and div_row ~= nil and sec_row ~= nil, "space, divider, and agents_section rows exist")
+  H.assert_true(sp_row < div_row and div_row < sec_row, "Spaces above divider, Agents below divider")
+  H.assert_contains(lines[div_row], "────", "horizontal divider line rendered")
+  H.assert_contains(lines[sec_row], "Agents 1", "Agents count excludes Shell")
+  H.assert_true(top_sess_row ~= nil and bot_sess_row ~= nil, "distinct keys for top Space and bottom Agent rows")
+  H.assert_true(top_sess_row < div_row and bot_sess_row > sec_row, "agent row positioned below agents_section")
+  H.assert_true(s_shell ~= nil, "shell session exists")
+
+  -- 3. Bottom Agents section is in lower portion of window and responds to height changes
+  local win_h = vim.api.nvim_win_get_height(sb_win)
+  H.assert_true(sec_row >= math.floor(win_h * 0.5), "Agents section anchored in lower portion of sidebar")
+  if win_h >= 20 then
+    vim.api.nvim_win_set_height(sb_win, win_h - 4)
+    sidebar.on_win_resized()
+    local sec_row_short
+    for idx, m in ipairs(sidebar.row_meta_snapshot()) do
+      if m.kind == "agents_section" then sec_row_short = idx end
+    end
+    H.assert_true(sec_row_short ~= nil and sec_row_short <= sec_row, "on_win_resized re-anchors bottom section on height change")
+    vim.api.nvim_win_set_height(sb_win, win_h)
+    sidebar.on_win_resized()
+  end
+
+  -- 4. Clicking an agent row in the bottom Agents section preserves its own selected_key
+  H.assert_true(sidebar.activate_line(sb_win, bot_sess_row), "clicked bottom agent row")
+  H.assert_eq(sidebar.selected_key(), "agent_pane:session:" .. s_agy.id, "selected_key uses agent_pane prefix")
+  H.assert_eq(vim.api.nvim_win_get_cursor(sb_win)[1], bot_sess_row, "cursor stays on bottom agent row without colliding with top Space row")
+
+  -- 5. Right-clicking agents_section opens Sidebar menu with Collapse option
+  H.assert_true(sidebar.right_click_line(sb_win, sec_row), "right_click_line handled agents_section")
+  local mtxt = table.concat(vim.api.nvim_buf_get_lines(vim.api.nvim_get_current_buf(), 0, -1, false), "\n")
+  H.assert_contains(mtxt, "Collapse Agents section", "menu offers collapsing Agents section")
+  menu.close()
+
+  -- 6. Clicking agents_section collapses/expands it, pins collapsed header to bottom, and persists
+  H.assert_true(sidebar.has_clickable_row(sec_row), "agents_section is clickable")
+  H.assert_true(sidebar.activate_line(sb_win, sec_row), "collapsed agents_section via click")
+  H.assert_true(store.state.agents_section_collapsed == true, "agents_section_collapsed set")
+  local collapsed_lines = vim.api.nvim_buf_get_lines(buf, 0, -1, false)
+  local collapsed_snap = sidebar.row_meta_snapshot()
+  local collapsed_sec_row
+  local any_bot_agent = false
+  for idx, m in ipairs(collapsed_snap) do
+    if m.kind == "agents_section" then collapsed_sec_row = idx end
+    if m.key == "agent_pane:session:" .. s_agy.id then any_bot_agent = true end
+  end
+  H.assert_false(any_bot_agent, "agent rows hidden while agents_section collapsed")
+  H.assert_true(collapsed_sec_row ~= nil and collapsed_sec_row == #collapsed_lines, "collapsed Agents header pinned at very bottom")
+  H.assert_contains(collapsed_lines[collapsed_sec_row], "▸ Agents 1", "collapsed arrow shown")
+
+  H.assert_true(sidebar.right_click_line(sb_win, collapsed_sec_row), "right-click collapsed agents_section")
+  local mtxt2 = table.concat(vim.api.nvim_buf_get_lines(vim.api.nvim_get_current_buf(), 0, -1, false), "\n")
+  H.assert_contains(mtxt2, "Expand Agents section", "menu offers expanding Agents section")
+  menu.close()
+
+  -- Verify persistence across store.save() / reload
+  H.assert_true(store.save())
+  store.reset()
+  womni.setup({ state_dir = env_cb.state_dir })
+  H.assert_true(store.state.agents_section_collapsed == true, "agents_section_collapsed persisted across reload")
+
+  -- Re-open and expand
+  sidebar.open()
+  sidebar.render()
+  sb_win = sidebar.find_win_in_tab(vim.api.nvim_get_current_tabpage())
+  local reloaded_sec_row
+  for idx, m in ipairs(sidebar.row_meta_snapshot()) do
+    if m.kind == "agents_section" then reloaded_sec_row = idx end
+  end
+  H.assert_true(reloaded_sec_row ~= nil, "agents_section present after reload")
+  H.assert_true(sidebar.activate_line(sb_win, reloaded_sec_row), "expanded agents_section via click")
+  H.assert_false(store.state.agents_section_collapsed, "agents_section_collapsed cleared")
+  sidebar.close()
+end)
+
+H.test("fresh agents start in Initial (◌) separately from unverified Unknown (?)", function()
+  local env_init = H.new_temp_env()
+  H.setup_fresh_womni(env_init)
+  local sp = spaces.create_space("app", env_init.space_a)
+
+  local s_shell = terminal.start_session({ space = sp, provider = "shell" })
+  local s_agy = terminal.start_session({ space = sp, provider = "agy" })
+  local s_codex = terminal.start_session({ space = sp, provider = "codex" })
+  local s_unk = terminal.start_session({ space = sp, provider = "codex" })
+  s_unk.status = "unknown"
+
+  H.assert_eq(s_shell.status, "idle", "shell still starts in idle")
+  H.assert_eq(s_agy.status, "initial", "fresh agy starts in initial")
+  H.assert_eq(s_codex.status, "initial", "fresh codex starts in initial")
+
+  local counts = sidebar.space_counts(sp.id)
+  H.assert_eq(counts.initial, 2, "space_counts tracks initial")
+  H.assert_eq(counts.unknown, 1, "space_counts tracks unknown")
+
+  store.state.sidebar_view = "spaces"
+  sidebar.open()
+  sidebar.render()
+  local buf = sidebar.get_bufnr()
+  local joined = table.concat(vim.api.nvim_buf_get_lines(buf, 0, -1, false), "\n")
+  H.assert_contains(joined, "2 initial", "space summary shows initial count")
+  H.assert_contains(joined, "1 unknown", "space summary shows unknown count")
+  H.assert_contains(joined, "Initial 2", "Initial group rendered")
+  H.assert_contains(joined, "Unknown 1", "Unknown group rendered separately")
+
+  local ns = vim.api.nvim_create_namespace("womni_sidebar")
+  local ems = vim.api.nvim_buf_get_extmarks(buf, ns, 0, -1, { details = true })
+  local saw_initial_glyph, saw_unknown_glyph = false, false
+  for _, em in ipairs(ems) do
+    local vt = em[4] and em[4].virt_text and em[4].virt_text[1] and em[4].virt_text[1][1] or ""
+    if vt:find("◌", 1, true) then saw_initial_glyph = true end
+    if vt:find("?", 1, true) then saw_unknown_glyph = true end
+  end
+  H.assert_true(saw_initial_glyph, "Initial glyph ◌ rendered")
+  H.assert_true(saw_unknown_glyph, "Unknown glyph ? rendered")
+
+  -- First telemetry transitions initial -> idle / working cleanly
+  local providers = require("womni.providers")
+  providers.apply_event(s_codex, { event = "SessionStart", run_id = s_codex.run_id, ts = 1700000010 })
+  H.assert_eq(s_codex.status, "idle", "Codex SessionStart transitions initial -> idle")
+  providers.apply_event(s_agy, { event = "PreInvocation", run_id = s_agy.run_id, ts = 1700000011 })
+  H.assert_eq(s_agy.status, "working", "agy PreInvocation transitions initial -> working")
+
+  -- Resume returns agent to initial until telemetry arrives
+  terminal.finalize_stopped(s_codex, { exit_code = 0, skip_save = true })
+  H.assert_eq(s_codex.status, "stopped", "stopped before resume")
+  s_codex.native_id = "codex-resume-id"
+  local resumed_ok = terminal.resume_session(s_codex)
+  H.assert_true(resumed_ok, "resume succeeded")
+  H.assert_eq(s_codex.status, "initial", "resumed agent starts in initial")
+  sidebar.close()
+end)
+
 H.summary("test_spaces_sidebar")

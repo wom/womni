@@ -15,6 +15,20 @@ local M = {}
 
 local warned_hook_providers = {}
 
+local function resolve_space(space_id)
+  if space_id ~= nil then
+    return store.get_space(space_id)
+  end
+  return store.get_active_space()
+end
+
+local function resolve_session(session_id)
+  if session_id ~= nil then
+    return store.get_session(session_id)
+  end
+  return store.get_session_by_bufnr(vim.api.nvim_get_current_buf())
+end
+
 function M.reset_hook_warnings()
   warned_hook_providers = {}
 end
@@ -23,6 +37,13 @@ local function jump_to_agent(target, opts)
   opts = opts or {}
   if not target then
     return nil
+  end
+  if target.status ~= "stopped" then
+    local ok_own, own_err = terminal.verify_live_ownership(target)
+    if not ok_own then
+      vim.notify("womni: " .. tostring(own_err), vim.log.levels.WARN)
+      return nil
+    end
   end
   status.capture_origin_if_needed(target.id, { origin_override = opts.origin_override })
   local sp = store.get_space(target.space_id)
@@ -91,27 +112,29 @@ function M.back()
     local mains = spaces.main_windows(origin.tabpage)
     target_win = mains[1]
   end
-  if target_win and vim.api.nvim_win_is_valid(target_win) then
-    if origin.bufnr and vim.api.nvim_buf_is_valid(origin.bufnr) then
-      local cur_tab = vim.api.nvim_get_current_tabpage()
-      local existing = spaces.find_win_with_buf(cur_tab, origin.bufnr)
-      if existing and vim.api.nvim_win_is_valid(existing) then
-        target_win = existing
-      else
-        local cur_buf = vim.api.nvim_win_get_buf(target_win)
-        if cur_buf ~= origin.bufnr
-          and (vim.bo[cur_buf].filetype == "womni_placeholder" or store.get_session_by_bufnr(cur_buf) ~= nil)
-        then
-          vim.api.nvim_win_set_buf(target_win, origin.bufnr)
-        end
+  if not target_win or not vim.api.nvim_win_is_valid(target_win) then
+    return false
+  end
+  if origin.bufnr and vim.api.nvim_buf_is_valid(origin.bufnr) then
+    local cur_tab = vim.api.nvim_get_current_tabpage()
+    local existing = spaces.find_win_with_buf(cur_tab, origin.bufnr)
+    if existing and vim.api.nvim_win_is_valid(existing) then
+      target_win = existing
+    else
+      local cur_buf = vim.api.nvim_win_get_buf(target_win)
+      if cur_buf ~= origin.bufnr
+        and (vim.bo[cur_buf].filetype == "womni_placeholder" or store.get_session_by_bufnr(cur_buf) ~= nil)
+      then
+        vim.api.nvim_win_set_buf(target_win, origin.bufnr)
       end
     end
-    vim.api.nvim_set_current_win(target_win)
-    if sp then
-      sp.last_win = target_win
-    end
   end
-  if origin.is_terminal and origin.was_insert then
+  vim.api.nvim_set_current_win(target_win)
+  if sp then
+    sp.last_win = target_win
+  end
+  local focused_buf = vim.api.nvim_win_get_buf(target_win)
+  if origin.is_terminal and origin.was_insert and vim.bo[focused_buf].buftype == "terminal" then
     pcall(vim.cmd, "startinsert")
   else
     pcall(vim.cmd, "stopinsert")
@@ -132,24 +155,27 @@ function M.new_space(name, dir)
     return spaces.create_space(name, dir or vim.fn.getcwd())
   end
   vim.ui.input({ prompt = "Space name: " }, function(input_name)
-    if not input_name or input_name == "" then
+    local trimmed = input_name and vim.trim(input_name) or ""
+    if trimmed == "" then
       return
     end
     vim.ui.input({ prompt = "Directory: ", default = dir or vim.fn.getcwd(), completion = "dir" }, function(input_dir)
-      if not input_dir or input_dir == "" then
+      local trimmed_dir = input_dir and vim.trim(input_dir) or ""
+      if trimmed_dir == "" then
         return
       end
-      spaces.create_space(input_name, input_dir)
+      spaces.create_space(trimmed, trimmed_dir)
     end)
   end)
 end
 
-local function ensure_audit_and_poll()
+local function ensure_audit_and_poll(opts)
+  opts = opts or {}
   local first_audit = not store.state.audit_done
   local audit_res = nil
   if first_audit then
     audit_res = review.audit()
-    if store.state.active_space_id and store.get_space(store.state.active_space_id) then
+    if not opts.skip_switch and store.state.active_space_id and store.get_space(store.state.active_space_id) then
       spaces.switch_space(store.state.active_space_id)
     end
   end
@@ -175,9 +201,11 @@ function M.start_provider(provider, cwd, opts)
     target_win = opts.target_win,
     enter_insert = opts.enter_insert,
   })
-  if not sess and err then
-    vim.notify("womni: " .. tostring(err), vim.log.levels.ERROR)
-    return nil, err
+  if err then
+    vim.notify("womni: " .. tostring(err), sess and vim.log.levels.WARN or vim.log.levels.ERROR)
+    if not sess then
+      return nil, err
+    end
   end
   if (provider == "codex" or provider == "copilot" or provider == "agy")
     and not warned_hook_providers[provider]
@@ -189,7 +217,7 @@ function M.start_provider(provider, cwd, opts)
       vim.log.levels.WARN
     )
   end
-  ensure_audit_and_poll()
+  ensure_audit_and_poll({ skip_switch = true })
   return sess, err
 end
 
@@ -208,7 +236,8 @@ end
 function M.resume_copilot_session(space_id, opts)
   opts = opts or {}
   local copilot = require("womni.providers.copilot")
-  local sp = (space_id and store.get_space(space_id)) or store.get_active_space()
+  local sp = resolve_space(space_id)
+  local sp_id = sp and sp.id or nil
   local cwd = (sp and sp.dir) or vim.fn.getcwd()
   copilot.list_saved_sessions({ cwd = cwd, all = opts.all }, function(sessions, err)
     if not sessions then
@@ -249,7 +278,7 @@ function M.resume_copilot_session(space_id, opts)
           return
         end
       end
-      local target_sp = sp or store.get_active_space()
+      local target_sp = (sp_id and store.get_space(sp_id)) or store.get_active_space()
       if not target_sp then
         target_sp = spaces.create_space(vim.fs.basename(picked.cwd or cwd), picked.cwd or cwd)
       end
@@ -269,11 +298,13 @@ function M.resume_copilot_session(space_id, opts)
         target_win = opts.target_win,
         enter_insert = opts.enter_insert,
       })
-      if not sess and serr then
-        vim.notify("womni: " .. tostring(serr), vim.log.levels.ERROR)
-        return
+      if serr then
+        vim.notify("womni: " .. tostring(serr), sess and vim.log.levels.WARN or vim.log.levels.ERROR)
+        if not sess then
+          return
+        end
       end
-      ensure_audit_and_poll()
+      ensure_audit_and_poll({ skip_switch = true })
     end)
   end)
 end
@@ -313,7 +344,10 @@ function M.close_pane(win)
 end
 
 function M.paste_to_pane(win)
-  if win and vim.api.nvim_win_is_valid(win) then
+  if win ~= nil then
+    if not vim.api.nvim_win_is_valid(win) then
+      return false
+    end
     pcall(vim.api.nvim_set_current_win, win)
   end
   local cur_win = vim.api.nvim_get_current_win()
@@ -353,8 +387,7 @@ function M.toggle_right_click_passthrough(buf)
 end
 
 function M.stop_current(session_id)
-  local sess = session_id and store.get_session(session_id)
-    or store.get_session_by_bufnr(vim.api.nvim_get_current_buf())
+  local sess = resolve_session(session_id)
   if not sess then
     vim.notify("womni: no active session to stop", vim.log.levels.INFO)
     return false
@@ -367,8 +400,7 @@ function M.stop_current(session_id)
 end
 
 function M.forget_stopped(session_id)
-  local sess = session_id and store.get_session(session_id)
-    or store.get_session_by_bufnr(vim.api.nvim_get_current_buf())
+  local sess = resolve_session(session_id)
   if not sess then
     vim.notify("womni: no stopped session selected", vim.log.levels.INFO)
     return false
@@ -381,18 +413,23 @@ function M.forget_stopped(session_id)
 end
 
 function M.rename_space(space_id, new_name)
-  local sp = (space_id and store.get_space(space_id)) or store.get_active_space()
+  local sp = resolve_space(space_id)
   if not sp then
     vim.notify("womni: no space selected", vim.log.levels.INFO)
     return false
   end
   local function apply(val)
     if val == nil then
-      return
+      return false
     end
     local trimmed = vim.trim(val)
     if trimmed == "" then
-      return
+      return false
+    end
+    local dup = store.get_space_by_name(trimmed)
+    if dup and dup.id ~= sp.id then
+      vim.notify("womni: Space already exists: " .. trimmed, vim.log.levels.WARN)
+      return false
     end
     sp.name = trimmed
     local ok_save, save_err = store.save()
@@ -400,17 +437,17 @@ function M.rename_space(space_id, new_name)
       vim.notify("womni: failed to save renamed Space: " .. tostring(save_err), vim.log.levels.ERROR)
     end
     store.notify()
+    return true
   end
   if new_name ~= nil then
-    apply(new_name)
-    return true
+    return apply(new_name)
   end
   vim.ui.input({ prompt = "Space name: ", default = sp.name or "" }, apply)
   return true
 end
 
 function M.set_space_dir(space_id, new_dir)
-  local sp = (space_id and store.get_space(space_id)) or store.get_active_space()
+  local sp = resolve_space(space_id)
   if not sp then
     vim.notify("womni: no space selected", vim.log.levels.INFO)
     return false
@@ -444,7 +481,7 @@ end
 
 function M.delete_space(space_id, opts)
   opts = opts or {}
-  local sp = (space_id and store.get_space(space_id)) or store.get_active_space()
+  local sp = resolve_space(space_id)
   if not sp then
     vim.notify("womni: no space selected", vim.log.levels.INFO)
     return false
@@ -481,6 +518,9 @@ function M.delete_space(space_id, opts)
   end
 
   local function do_delete()
+    if not store.get_space(sp.id) then
+      return false
+    end
     local sessions, _, _, still_blocked, still_reason = inspect_sessions()
     if still_blocked then
       vim.notify(
@@ -515,16 +555,17 @@ function M.delete_space(space_id, opts)
       end
     end
 
-    local saved_sessions = vim.deepcopy(sessions)
+    local saved_sessions = {}
+    local saved_layout = vim.deepcopy(sp.layout)
+    local placeholders_to_delete = {}
     for _, sess in ipairs(sessions) do
-      local ok_f, ferr = terminal.forget_session(sess)
-      if not ok_f then
-        vim.notify(
-          string.format("womni: failed to forget session in Space '%s': %s; Space retained", sp.name, tostring(ferr)),
-          vim.log.levels.ERROR
-        )
-        return false
+      table.insert(saved_sessions, sess)
+      if sess.placeholder_bufnr and vim.api.nvim_buf_is_valid(sess.placeholder_bufnr) then
+        table.insert(placeholders_to_delete, sess.placeholder_bufnr)
       end
+      providers.on_session_stopped(sess)
+      spaces.remove_session_from_layout(sp, sess.id)
+      store.remove_session(sess.id)
     end
 
     local sp_name = sp.name
@@ -539,7 +580,8 @@ function M.delete_space(space_id, opts)
     store.remove_space(sp.id)
     local ok_save, save_err = store.save()
     if not ok_save then
-      -- Restore Space in memory (and notify) without closing its tabpage
+      -- Restore Space and sessions cleanly in memory without closing its tabpage
+      sp.layout = saved_layout
       if sp_idx and sp_idx <= #store.state.spaces + 1 then
         table.insert(store.state.spaces, sp_idx, sp)
       else
@@ -554,6 +596,12 @@ function M.delete_space(space_id, opts)
       store.notify()
       vim.notify("womni: failed to commit Space deletion for '" .. sp_name .. "': " .. tostring(save_err), vim.log.levels.ERROR)
       return false
+    end
+
+    for _, pbuf in ipairs(placeholders_to_delete) do
+      if vim.api.nvim_buf_is_valid(pbuf) then
+        pcall(vim.api.nvim_buf_delete, pbuf, { force = true })
+      end
     end
 
     local origin = status.get_triage_origin()
@@ -638,8 +686,7 @@ function M.delete_space(space_id, opts)
 end
 
 function M.rename_session(session_id, label)
-  local sess = session_id and store.get_session(session_id)
-    or store.get_session_by_bufnr(vim.api.nvim_get_current_buf())
+  local sess = resolve_session(session_id)
   if not sess then
     vim.notify("womni: no session selected", vim.log.levels.INFO)
     return false
@@ -696,15 +743,16 @@ local STATUS_PRIORITY = {
   done = 2,
   working = 3,
   idle = 4,
-  unknown = 5,
-  stopped = 6,
+  initial = 5,
+  unknown = 6,
+  stopped = 7,
 }
 
 function M.goto_picker()
   local sessions = store.all_sessions()
   table.sort(sessions, function(a, b)
-    local pa = STATUS_PRIORITY[a.status or "unknown"] or 5
-    local pb = STATUS_PRIORITY[b.status or "unknown"] or 5
+    local pa = STATUS_PRIORITY[a.status or "unknown"] or 6
+    local pb = STATUS_PRIORITY[b.status or "unknown"] or 6
     if pa ~= pb then
       return pa < pb
     end
@@ -783,7 +831,7 @@ local function unique_worktree_space_name(repo_name, branch)
 end
 
 function M.new_worktree(space_id, branch_override)
-  local sp = (space_id and store.get_space(space_id)) or store.get_active_space()
+  local sp = resolve_space(space_id)
   if not sp then
     vim.notify("womni: no active Space", vim.log.levels.INFO)
     return nil, "no active Space"
@@ -830,7 +878,7 @@ function M.new_worktree(space_id, branch_override)
 end
 
 function M.open_worktree(space_id)
-  local sp = (space_id and store.get_space(space_id)) or store.get_active_space()
+  local sp = resolve_space(space_id)
   if not sp then
     vim.notify("womni: no active Space", vim.log.levels.INFO)
     return false
@@ -840,20 +888,22 @@ function M.open_worktree(space_id)
     vim.notify("womni: " .. tostring(err), vim.log.levels.WARN)
     return false
   end
-  local norm_cur = util.normalize_dir(sp.dir)
+  local canon_cur = git.canonical_dir(sp.dir)
   local items = {}
-  for _, wt in ipairs(list) do
-    if not wt.bare and wt.path ~= norm_cur then
+  for idx, wt in ipairs(list) do
+    local canon_wt = git.canonical_dir(wt.path)
+    if not wt.bare and canon_wt ~= canon_cur then
       local label = wt.branch or vim.fs.basename(wt.path)
       local existing = nil
       for _, cand in ipairs(store.state.spaces) do
-        if util.normalize_dir(cand.dir) == wt.path then
+        if git.canonical_dir(cand.dir) == canon_wt then
           existing = cand
           break
         end
       end
       table.insert(items, {
         path = wt.path,
+        is_main = (idx == 1),
         branch = wt.branch or vim.fs.basename(wt.path),
         existing_id = existing and existing.id or nil,
         label = string.format("%s · %s%s", label, util.short_dir(wt.path), existing and " (open)" or ""),
@@ -878,8 +928,8 @@ function M.open_worktree(space_id)
     end
     local sp_name = unique_worktree_space_name(git.repo_name(sp.dir), choice.branch)
     local new_sp = spaces.create_space(sp_name, choice.path, {
-      parent_space_id = parent_id,
-      is_worktree = true,
+      parent_space_id = (not choice.is_main) and parent_id or nil,
+      is_worktree = not choice.is_main,
     })
     if new_sp then
       spaces.switch_space(new_sp.id)
@@ -895,20 +945,22 @@ end
 
 function M.delete_worktree_checkout(space_id, opts)
   opts = opts or {}
-  local sp = (space_id and store.get_space(space_id)) or store.get_active_space()
+  local sp = resolve_space(space_id)
   if not sp or not sp.is_worktree then
     vim.notify("womni: selected Space is not a worktree checkout", vim.log.levels.WARN)
     return false
   end
+  local sp_id = sp.id
   local wt_dir = sp.dir
   local wt_name = sp.name
+  local canon_wt = git.canonical_dir(wt_dir)
   local parent = sp.parent_space_id and store.get_space(sp.parent_space_id) or nil
   local repo_dir = parent and parent.dir or nil
   if not repo_dir then
     local list = git.list_worktrees(wt_dir)
     if list then
       for _, wt in ipairs(list) do
-        if not wt.bare and wt.path ~= util.normalize_dir(wt_dir) then
+        if git.canonical_dir(wt.path) ~= canon_wt then
           repo_dir = wt.path
           break
         end
@@ -920,9 +972,9 @@ function M.delete_worktree_checkout(space_id, opts)
     return false
   end
 
-  local function perform()
-    -- Check attachment guard before closing Space
-    for _, sess in ipairs(store.sessions_in_space(sp.id)) do
+  local function check_and_stop_sessions(cur_sp)
+    local sessions = store.sessions_in_space(cur_sp.id)
+    for _, sess in ipairs(sessions) do
       if sess.status ~= "stopped" then
         local ok_own, own_err = terminal.verify_live_ownership(sess)
         if not ok_own then
@@ -931,6 +983,26 @@ function M.delete_worktree_checkout(space_id, opts)
         end
       end
     end
+    for _, sess in ipairs(sessions) do
+      if sess.status ~= "stopped" then
+        local ok_s, serr = terminal.stop_session(sess)
+        if not ok_s then
+          vim.notify("womni: failed to stop session in worktree '" .. wt_name .. "': " .. tostring(serr), vim.log.levels.ERROR)
+          return false
+        end
+      end
+    end
+    return true
+  end
+
+  local function perform()
+    local cur_sp = store.get_space(sp_id)
+    if not cur_sp then
+      return false
+    end
+    if not check_and_stop_sessions(cur_sp) then
+      return false
+    end
     local ok_rm, rm_err, needs_force = git.remove_worktree(repo_dir, wt_dir, { force = opts.force_git == true })
     if not ok_rm then
       if needs_force and not opts.force_git then
@@ -938,13 +1010,21 @@ function M.delete_worktree_checkout(space_id, opts)
           prompt = string.format("Worktree '%s' has modified/untracked files. Force remove? [y/N]: ", wt_name),
         }, function(ans)
           if ans and (vim.trim(ans):lower() == "y" or vim.trim(ans):lower() == "yes") then
+            local live_sp = store.get_space(sp_id)
+            if not live_sp then
+              return
+            end
+            if not check_and_stop_sessions(live_sp) then
+              return
+            end
             local ok_f, ferr = git.remove_worktree(repo_dir, wt_dir, { force = true })
             if not ok_f then
               vim.notify("womni: failed to remove worktree: " .. tostring(ferr), vim.log.levels.ERROR)
               return
             end
-            M.delete_space(sp.id, { force = true })
-            vim.notify("womni: deleted worktree checkout '" .. wt_name .. "' (branch kept)", vim.log.levels.INFO)
+            if M.delete_space(sp_id, { force = true }) then
+              vim.notify("womni: deleted worktree checkout '" .. wt_name .. "' (branch kept)", vim.log.levels.INFO)
+            end
           end
         end)
         return false
@@ -952,7 +1032,7 @@ function M.delete_worktree_checkout(space_id, opts)
       vim.notify("womni: failed to remove worktree: " .. tostring(rm_err), vim.log.levels.ERROR)
       return false
     end
-    local ok_del = M.delete_space(sp.id, { force = true })
+    local ok_del = M.delete_space(sp_id, { force = true })
     if ok_del then
       vim.notify("womni: deleted worktree checkout '" .. wt_name .. "' (branch kept)", vim.log.levels.INFO)
     end
@@ -973,8 +1053,7 @@ function M.delete_worktree_checkout(space_id, opts)
 end
 
 function M.scrollback(session_id)
-  local sess = session_id and store.get_session(session_id)
-    or store.get_session_by_bufnr(vim.api.nvim_get_current_buf())
+  local sess = resolve_session(session_id)
   local buf, err = terminal.open_scrollback(sess)
   if not buf and err then
     vim.notify("womni: " .. tostring(err), vim.log.levels.WARN)
@@ -994,6 +1073,7 @@ function M.setup_hooks(opts)
     end
   end
   table.sort(msgs)
+  splash.invalidate_hooks_cache()
   splash.render_all()
   vim.notify("womni hooks: " .. table.concat(msgs, ", "), vim.log.levels.INFO)
   return res

@@ -15,15 +15,81 @@ local selected_key = nil
 local spinner_idx = 1
 local timer = nil
 local timer_interval_ms = nil
+local resize_save_timer = nil
+local last_rendered_working = false
+local last_rendered_width = nil
+local last_rendered_height = nil
 local sync_guard = false
 local closing_guard = false
 local callbacks = {}
+
+local function count_non_floating_wins(tab)
+  local n = 0
+  if not tab or not vim.api.nvim_tabpage_is_valid(tab) then
+    return 0
+  end
+  for _, w in ipairs(vim.api.nvim_tabpage_list_wins(tab)) do
+    if vim.api.nvim_win_is_valid(w) then
+      local cfg = vim.api.nvim_win_get_config(w)
+      if not (cfg and cfg.relative and cfg.relative ~= "") then
+        n = n + 1
+      end
+    end
+  end
+  return n
+end
+
+local function stop_resize_timer()
+  if resize_save_timer then
+    pcall(function()
+      resize_save_timer:stop()
+      resize_save_timer:close()
+    end)
+    resize_save_timer = nil
+  end
+end
+
+local function schedule_resize_save()
+  stop_resize_timer()
+  local handle = vim.uv.new_timer()
+  if not handle then
+    store.save()
+    return
+  end
+  resize_save_timer = handle
+  handle:start(350, 0, vim.schedule_wrap(function()
+    if resize_save_timer == handle then
+      stop_resize_timer()
+      store.save()
+    end
+  end))
+end
+
+local function apply_sidebar_win_opts(win)
+  if not win or not vim.api.nvim_win_is_valid(win) then
+    return
+  end
+  vim.wo[win][0].number = false
+  vim.wo[win][0].relativenumber = false
+  vim.wo[win][0].signcolumn = "no"
+  vim.wo[win][0].foldcolumn = "0"
+  vim.wo[win][0].statuscolumn = ""
+  vim.wo[win][0].winfixwidth = true
+  vim.wo[win][0].wrap = false
+  vim.wo[win][0].cursorline = true
+  vim.wo[win][0].spell = false
+  vim.wo[win][0].list = false
+  pcall(function()
+    vim.wo[win][0].fillchars = "eob: "
+  end)
+end
 
 local STATUS_GROUPS = {
   { key = "needs_you", label = "Needs you", hl = "WomniNeedsYou" },
   { key = "working", label = "Working", hl = "WomniWorking" },
   { key = "done", label = "Done", hl = "WomniDone" },
   { key = "idle", label = "Idle", hl = "WomniIdle" },
+  { key = "initial", label = "Initial", hl = "WomniInitial" },
   { key = "unknown", label = "Unknown", hl = "WomniUnknown" },
 }
 
@@ -32,6 +98,7 @@ local STATE_LABELS = {
   working = "Working",
   done = "Done",
   idle = "Idle",
+  initial = "Initial",
   unknown = "Unknown",
   stopped = "Stopped",
 }
@@ -94,6 +161,8 @@ local function status_glyph(st)
     return icons.done or "✓", "WomniDone"
   elseif st == "idle" then
     return icons.idle or "○", "WomniIdle"
+  elseif st == "initial" then
+    return icons.initial or "◌", "WomniInitial"
   elseif st == "stopped" then
     return icons.stopped or "■", "WomniStopped"
   else
@@ -132,7 +201,7 @@ local function ensure_timer()
     stop_timer()
     return
   end
-  local desired_ms = has_working_agent() and 150 or 30000
+  local desired_ms = last_rendered_working and 150 or 30000
   if timer and timer_interval_ms == desired_ms then
     return
   end
@@ -149,12 +218,11 @@ local function ensure_timer()
       stop_timer()
       return
     end
-    if has_working_agent() then
+    if last_rendered_working then
       local frames = config.get().icons.spinner or { "⠋" }
       spinner_idx = (spinner_idx % #frames) + 1
     end
     M.render()
-    ensure_timer()
   end))
 end
 
@@ -197,55 +265,95 @@ local function visible_session_map()
   return map
 end
 
-local function build_agents_lines(width, now_ts)
-  local icons = config.get().icons
-  local vis = visible_session_map()
-  local lines = {}
-  local meta = {}
-  local extmarks = {}
-  local highlights = {}
-
+local function collect_matched_agents()
   local matched_agents = {}
   for _, sess in pairs(store.state.sessions) do
     if providers.is_session_agent(sess) and sess.status ~= "stopped" then
       table.insert(matched_agents, sess)
     end
   end
+  return matched_agents
+end
 
-  local unmatched = store.state.unmatched or {}
-  local warn_parts = {}
-  if #unmatched > 0 then
-    table.insert(warn_parts, string.format("%s %d unmatched", icons.warn or "⚠", #unmatched))
+local function append_brand_header(lines, meta, extmarks, highlights, width, matched_agents, unmatched)
+  local icons = config.get().icons
+  local brand = "◈ womni"
+  local line_idx = #lines
+  table.insert(lines, brand)
+  table.insert(meta, { kind = "brand", key = "brand:womni" })
+  table.insert(highlights, { line = line_idx, col = 0, end_col = 3, hl = "WomniSplash1" })
+  table.insert(highlights, { line = line_idx, col = 4, end_col = 5, hl = "WomniSplash1" })
+  table.insert(highlights, { line = line_idx, col = 5, end_col = 6, hl = "WomniSplash2" })
+  table.insert(highlights, { line = line_idx, col = 6, end_col = 7, hl = "WomniSplash3" })
+  table.insert(highlights, { line = line_idx, col = 7, end_col = 8, hl = "WomniSplash4" })
+  table.insert(highlights, { line = line_idx, col = 8, end_col = 9, hl = "WomniSplash5" })
+
+  local n_needs, n_done = 0, 0
+  for _, sess in ipairs(matched_agents or {}) do
+    if sess.status == "needs_you" then
+      n_needs = n_needs + 1
+    elseif sess.status == "done" then
+      n_done = n_done + 1
+    end
   end
-  if store.state.audit_stale then
-    table.insert(warn_parts, string.format("%s stale", icons.warn or "⚠"))
+  local n_unmatched = unmatched and #unmatched or 0
+  local right_txt, right_hl
+  if n_needs > 0 or n_unmatched > 0 or n_done > 0 then
+    local parts = {}
+    if n_needs > 0 then
+      table.insert(parts, string.format("%s %d", icons.needs_you or "!", n_needs))
+    end
+    if n_unmatched > 0 then
+      table.insert(parts, string.format("%s %d", icons.warn or "⚠", n_unmatched))
+    end
+    if n_done > 0 then
+      table.insert(parts, string.format("%s %d", icons.done or "✓", n_done))
+    end
+    right_txt = table.concat(parts, " · ")
+    if n_needs > 0 then
+      right_hl = "WomniNeedsYou"
+    elseif n_unmatched > 0 then
+      right_hl = "WomniUnmatchedWarn"
+    else
+      right_hl = "WomniDone"
+    end
+  else
+    right_txt = config.get().menu_key or "<M-a>"
+    right_hl = "WomniDim"
   end
 
-  local header_prefix = string.format("Agents %d", #matched_agents)
-  local header = header_prefix .. " [+]"
-  local btn_start = vim.fn.strdisplaywidth(header_prefix) + 2
-  local btn_end = btn_start + 2
-  table.insert(lines, header)
-  table.insert(meta, { kind = "header", key = "header:agents", add_cols = { btn_start, btn_end } })
-  table.insert(highlights, { line = #lines - 1, col = 0, end_col = #header_prefix, hl = "WomniHeader" })
-  table.insert(highlights, { line = #lines - 1, col = #header_prefix + 1, end_col = #header, hl = "WomniAction" })
-  if #warn_parts > 0 then
+  local avail = width - vim.fn.strdisplaywidth(brand) - 1
+  if avail >= 3 then
     table.insert(extmarks, {
-      line = #lines - 1,
-      virt_text = { { table.concat(warn_parts, " · "), "WomniUnmatchedWarn" } },
+      line = line_idx,
+      virt_text = { { util.truncate_display(right_txt, avail), right_hl } },
       virt_text_pos = "right_align",
     })
   end
 
+  local divider = string.rep("─", math.max(4, width))
+  table.insert(lines, divider)
+  table.insert(meta, { kind = "divider", key = "divider:brand" })
+  table.insert(highlights, { line = #lines - 1, col = 0, end_col = #divider, hl = "WomniDim" })
+end
+
+local function append_agents_body(lines, meta, extmarks, highlights, width, now_ts, vis, matched_agents, unmatched, opts)
+  opts = opts or {}
+  local icons = config.get().icons
+  local key_prefix = opts.key_prefix or ""
+  local compact = opts.compact == true
+
   -- Pinned Unmatched group
   if #unmatched > 0 then
-    table.insert(lines, "")
-    table.insert(meta, { kind = "spacer", key = "spacer:unmatched" })
+    if not compact then
+      table.insert(lines, "")
+      table.insert(meta, { kind = "spacer", key = key_prefix .. "spacer:unmatched" })
+    end
     local collapsed = store.state.unmatched_collapsed == true
     local arrow = collapsed and (icons.collapsed or "▸") or (icons.expanded or "▾")
     local gline = string.format("%s Unmatched %d", arrow, #unmatched)
     table.insert(lines, gline)
-    table.insert(meta, { kind = "unmatched_group", key = "group:unmatched" })
+    table.insert(meta, { kind = "unmatched_group", key = key_prefix .. "group:unmatched" })
     table.insert(highlights, { line = #lines - 1, col = 0, end_col = #gline, hl = "WomniUnmatchedWarn" })
 
     if not collapsed then
@@ -271,7 +379,7 @@ local function build_agents_lines(width, now_ts)
         end
         local left = "  " .. util.truncate_display(left_raw, max_left)
         table.insert(lines, left)
-        table.insert(meta, { kind = "unmatched_item", key = "unmatched:" .. tostring(item.name), tmux_name = item.name, item = item })
+        table.insert(meta, { kind = "unmatched_item", key = key_prefix .. "unmatched:" .. tostring(item.name), tmux_name = item.name, item = item })
         table.insert(extmarks, {
           line = #lines - 1,
           virt_text = { { right_txt, ghl } },
@@ -320,21 +428,26 @@ local function build_agents_lines(width, now_ts)
     end
 
     if #items > 0 then
-      table.insert(lines, "")
-      table.insert(meta, { kind = "spacer", key = "spacer:" .. grp.key })
+      if not compact then
+        table.insert(lines, "")
+        table.insert(meta, { kind = "spacer", key = key_prefix .. "spacer:" .. grp.key })
+      end
       local collapsed = store.state.collapsed_groups[grp.key] == true
       local arrow = collapsed and (icons.collapsed or "▸") or (icons.expanded or "▾")
       local gline = string.format("%s %s %d", arrow, grp.label, #items)
       table.insert(lines, gline)
-      table.insert(meta, { kind = "status_group", key = "group:" .. grp.key, group = grp.key })
+      table.insert(meta, { kind = "status_group", key = key_prefix .. "group:" .. grp.key, group = grp.key })
       table.insert(highlights, { line = #lines - 1, col = 0, end_col = #gline, hl = grp.hl })
 
       if not collapsed then
         for _, sess in ipairs(items) do
+          if sess.status == "working" then
+            last_rendered_working = true
+          end
           local pmeta = providers.provider_meta(providers.effective_provider(sess))
           local sp = store.get_space(sess.space_id)
           local sp_name = sp and sp.name or "?"
-          local ref_ts = sess.needs_you_since or sess.done_since or sess.updated_at or sess.created_at
+          local ref_ts = sess.needs_you_since or sess.done_since or sess.working_since or sess.updated_at or sess.created_at
           local age = util.format_age(ref_ts, now_ts)
           local glyph, ghl = status_glyph(sess.status)
           local right_txt = string.format("%s %s", age, glyph)
@@ -345,7 +458,7 @@ local function build_agents_lines(width, now_ts)
           local left_raw = string.format("%s %s · %s", pmeta.icon, sp_name, title)
           local left = prefix .. util.truncate_display(left_raw, max_left)
           table.insert(lines, left)
-          table.insert(meta, { kind = "session", key = "session:" .. sess.id, id = sess.id })
+          table.insert(meta, { kind = "session", key = key_prefix .. "session:" .. sess.id, id = sess.id })
           if vstate then
             table.insert(highlights, { line = #lines - 1, col = 0, end_col = #prefix, hl = "WomniVisible" })
           end
@@ -360,19 +473,73 @@ local function build_agents_lines(width, now_ts)
   end
 
   if #matched_agents == 0 and #unmatched == 0 then
-    table.insert(lines, "")
-    table.insert(meta, { kind = "spacer", key = "spacer:empty" })
+    if not compact then
+      table.insert(lines, "")
+      table.insert(meta, { kind = "spacer", key = key_prefix .. "spacer:empty" })
+    end
     local empty = "  No active agents"
     table.insert(lines, empty)
-    table.insert(meta, { kind = "empty", key = "empty" })
+    table.insert(meta, { kind = "empty", key = key_prefix .. "empty" })
     table.insert(highlights, { line = #lines - 1, col = 0, end_col = #empty, hl = "WomniDim" })
   end
+end
+
+local function build_agents_lines(width, now_ts)
+  local icons = config.get().icons
+  local vis = visible_session_map()
+  local lines = {}
+  local meta = {}
+  local extmarks = {}
+  local highlights = {}
+
+  local matched_agents = collect_matched_agents()
+  local unmatched = store.state.unmatched or {}
+  append_brand_header(lines, meta, extmarks, highlights, width, matched_agents, unmatched)
+  local warn_parts = {}
+  if #unmatched > 0 then
+    table.insert(warn_parts, string.format("%s %d unmatched", icons.warn or "⚠", #unmatched))
+  end
+  if store.state.audit_stale then
+    table.insert(warn_parts, string.format("%s stale", icons.warn or "⚠"))
+  end
+
+  local header_prefix = string.format("Agents %d", #matched_agents)
+  local add_btn = "[+]"
+  local switch_sep = " · "
+  local switch_lbl = "Spaces"
+  local header = header_prefix .. " " .. add_btn .. switch_sep .. switch_lbl
+  local btn_start = vim.fn.strdisplaywidth(header_prefix) + 2
+  local btn_end = btn_start + 2
+  local sw_start = vim.fn.strdisplaywidth(header_prefix .. " " .. add_btn .. switch_sep) + 1
+  local sw_end = sw_start + vim.fn.strdisplaywidth(switch_lbl) - 1
+  local sw_byte_start = #header_prefix + 1 + #add_btn
+  table.insert(lines, header)
+  table.insert(meta, { kind = "header", key = "header:agents", add_cols = { btn_start, btn_end }, switch_cols = { sw_start, sw_end } })
+  table.insert(highlights, { line = #lines - 1, col = 0, end_col = #header_prefix, hl = "WomniHeader" })
+  table.insert(highlights, { line = #lines - 1, col = #header_prefix + 1, end_col = sw_byte_start, hl = "WomniAction" })
+  table.insert(highlights, { line = #lines - 1, col = sw_byte_start, end_col = #header, hl = "WomniDim" })
+  if #warn_parts > 0 then
+    local warn_raw = table.concat(warn_parts, " · ")
+    local avail_warn = width - vim.fn.strdisplaywidth(header) - 1
+    if avail_warn >= 4 then
+      table.insert(extmarks, {
+        line = #lines - 1,
+        virt_text = { { util.truncate_display(warn_raw, avail_warn), "WomniUnmatchedWarn" } },
+        virt_text_pos = "right_align",
+      })
+    end
+  end
+
+  append_agents_body(lines, meta, extmarks, highlights, width, now_ts, vis, matched_agents, unmatched, {
+    key_prefix = "",
+    compact = false,
+  })
 
   return lines, meta, extmarks, highlights
 end
 
 function M.space_counts(space_id)
-  local counts = { needs_you = 0, working = 0, done = 0, idle = 0, unknown = 0, stopped = 0 }
+  local counts = { needs_you = 0, working = 0, done = 0, idle = 0, initial = 0, unknown = 0, stopped = 0 }
   for _, sess in ipairs(store.sessions_in_space(space_id)) do
     if providers.is_session_agent(sess) then
       local st = sess.status or "unknown"
@@ -395,13 +562,16 @@ local function format_space_summary(counts)
   if counts.done > 0 then
     table.insert(parts, string.format("%d done", counts.done))
   end
+  if counts.initial > 0 then
+    table.insert(parts, string.format("%d initial", counts.initial))
+  end
   if counts.unknown > 0 then
     table.insert(parts, string.format("%d unknown", counts.unknown))
   end
   return table.concat(parts, " · ")
 end
 
-local function build_spaces_lines(width, now_ts)
+local function build_spaces_lines(width, now_ts, win_height)
   local icons = config.get().icons
   local vis = visible_session_map()
   local lines = {}
@@ -409,13 +579,22 @@ local function build_spaces_lines(width, now_ts)
   local extmarks = {}
   local highlights = {}
 
+  local matched_agents = collect_matched_agents()
   local unmatched = store.state.unmatched or {}
+  append_brand_header(lines, meta, extmarks, highlights, width, matched_agents, unmatched)
   local header_prefix = "Spaces"
-  local header = header_prefix .. " [+]"
+  local add_btn = "[+]"
+  local switch_sep = " · "
+  local switch_lbl = "Agents"
+  local header = header_prefix .. " " .. add_btn .. switch_sep .. switch_lbl
+  local sw_start = vim.fn.strdisplaywidth(header_prefix .. " " .. add_btn .. switch_sep) + 1
+  local sw_end = sw_start + vim.fn.strdisplaywidth(switch_lbl) - 1
+  local sw_byte_start = #header_prefix + 1 + #add_btn
   table.insert(lines, header)
-  table.insert(meta, { kind = "header", key = "header:spaces", add_cols = { 8, 10 } })
+  table.insert(meta, { kind = "header", key = "header:spaces", add_cols = { 8, 10 }, switch_cols = { sw_start, sw_end } })
   table.insert(highlights, { line = #lines - 1, col = 0, end_col = #header_prefix, hl = "WomniHeader" })
-  table.insert(highlights, { line = #lines - 1, col = #header_prefix + 1, end_col = #header, hl = "WomniAction" })
+  table.insert(highlights, { line = #lines - 1, col = #header_prefix + 1, end_col = sw_byte_start, hl = "WomniAction" })
+  table.insert(highlights, { line = #lines - 1, col = sw_byte_start, end_col = #header, hl = "WomniDim" })
 
   local warn_parts = {}
   if #unmatched > 0 then
@@ -425,11 +604,15 @@ local function build_spaces_lines(width, now_ts)
     table.insert(warn_parts, string.format("%s stale", icons.warn or "⚠"))
   end
   if #warn_parts > 0 then
-    table.insert(extmarks, {
-      line = #lines - 1,
-      virt_text = { { table.concat(warn_parts, " · "), "WomniUnmatchedWarn" } },
-      virt_text_pos = "right_align",
-    })
+    local warn_raw = table.concat(warn_parts, " · ")
+    local avail_warn = width - vim.fn.strdisplaywidth(header) - 1
+    if avail_warn >= 4 then
+      table.insert(extmarks, {
+        line = #lines - 1,
+        virt_text = { { util.truncate_display(warn_raw, avail_warn), "WomniUnmatchedWarn" } },
+        virt_text_pos = "right_align",
+      })
+    end
   end
 
   if #store.state.spaces == 0 then
@@ -439,106 +622,226 @@ local function build_spaces_lines(width, now_ts)
     table.insert(lines, empty)
     table.insert(meta, { kind = "new_space_action", key = "action:new_space" })
     table.insert(highlights, { line = #lines - 1, col = 0, end_col = #empty, hl = "WomniAction" })
-    return lines, meta, extmarks, highlights
-  end
-
-  local ordered = {}
-  local children_by_parent = {}
-  local space_ids = {}
-  for _, sp in ipairs(store.state.spaces) do
-    space_ids[sp.id] = true
-  end
-  for _, sp in ipairs(store.state.spaces) do
-    if sp.parent_space_id and space_ids[sp.parent_space_id] and sp.parent_space_id ~= sp.id then
-      children_by_parent[sp.parent_space_id] = children_by_parent[sp.parent_space_id] or {}
-      table.insert(children_by_parent[sp.parent_space_id], sp)
+  else
+    local ordered = {}
+    local children_by_parent = {}
+    local space_ids = {}
+    for _, sp in ipairs(store.state.spaces) do
+      space_ids[sp.id] = true
     end
-  end
-  for _, sp in ipairs(store.state.spaces) do
-    if not (sp.parent_space_id and space_ids[sp.parent_space_id] and sp.parent_space_id ~= sp.id) then
-      table.insert(ordered, { space = sp, is_child = false })
+    for _, sp in ipairs(store.state.spaces) do
+      if sp.parent_space_id and space_ids[sp.parent_space_id] and sp.parent_space_id ~= sp.id then
+        children_by_parent[sp.parent_space_id] = children_by_parent[sp.parent_space_id] or {}
+        table.insert(children_by_parent[sp.parent_space_id], sp)
+      end
+    end
+    local visited = {}
+    local function visit(sp, depth)
+      if visited[sp.id] then
+        return
+      end
+      visited[sp.id] = true
+      table.insert(ordered, { space = sp, is_child = depth > 0, depth = depth })
       for _, child in ipairs(children_by_parent[sp.id] or {}) do
-        table.insert(ordered, { space = child, is_child = true })
+        visit(child, depth + 1)
+      end
+    end
+    for _, sp in ipairs(store.state.spaces) do
+      if not (sp.parent_space_id and space_ids[sp.parent_space_id] and sp.parent_space_id ~= sp.id) then
+        visit(sp, 0)
+      end
+    end
+    -- Fallback pass breaks any parent cycles so no Space is ever hidden
+    for _, sp in ipairs(store.state.spaces) do
+      if not visited[sp.id] then
+        visit(sp, 0)
+      end
+    end
+
+    for _, entry in ipairs(ordered) do
+      local sp = entry.space
+      local depth = entry.depth or 0
+      local is_child = entry.is_child
+      local indent = is_child and (string.rep("  ", depth) .. "└ ") or ""
+      local arrow = sp.collapsed and (icons.collapsed or "▸") or (icons.expanded or "▾")
+      local counts = M.space_counts(sp.id)
+      local summary = format_space_summary(counts)
+      local git_badge = git.format_badge(git.get_status(sp.dir))
+      local line_raw = string.format("%s%s %s", indent, arrow, sp.name)
+      if git_badge ~= "" then
+        line_raw = line_raw .. " " .. git_badge
+      end
+      if summary ~= "" then
+        line_raw = line_raw .. " · " .. summary
+      end
+      local max_sp_width = math.max(8, width - 5)
+      local line = util.truncate_display(line_raw, max_sp_width)
+      local hl = "WomniSpaceName"
+      if counts.needs_you > 0 then
+        hl = "WomniNeedsYou"
+      end
+      local add_start = math.max(4, width - 2)
+      local arrow_end_col = vim.fn.strdisplaywidth(indent .. arrow) + 1
+      table.insert(lines, line)
+      table.insert(meta, { kind = "space", key = "space:" .. sp.id, id = sp.id, add_cols = { add_start, width }, arrow_end_col = arrow_end_col })
+      table.insert(highlights, { line = #lines - 1, col = 0, end_col = #line, hl = hl })
+      table.insert(extmarks, {
+        line = #lines - 1,
+        virt_text = { { "[+]", "WomniAction" } },
+        virt_text_pos = "right_align",
+      })
+
+      if not sp.collapsed then
+        local sessions = store.sessions_in_space(sp.id)
+        for _, sess in ipairs(sessions) do
+          if providers.is_session_agent(sess) and sess.status == "working" then
+            last_rendered_working = true
+          end
+          local pmeta = providers.provider_meta(providers.effective_provider(sess))
+          local glyph, ghl = status_glyph(sess.status)
+          if not providers.is_session_agent(sess) then
+            glyph = sess.status == "stopped" and (icons.stopped or "■") or "○"
+            ghl = "WomniIdle"
+          end
+          local title = M.row_title(sess)
+          local suffix = ""
+          if sess.status == "stopped" then
+            if sess.native_id and sess.native_id ~= "" then
+              suffix = " (resumable)"
+            else
+              suffix = " (stopped)"
+            end
+          end
+          local age = util.format_age(sess.updated_at or sess.created_at, now_ts)
+          local right_txt = string.format("%s %s", age, glyph)
+          local max_left = math.max(8, width - vim.fn.strdisplaywidth(right_txt) - 6 - (is_child and 2 or 0))
+          local vstate = vis[sess.id]
+          local base_pad = is_child and "    " or "  "
+          local prefix = (vstate == "focused") and (base_pad .. "▸ ") or ((vstate == "visible") and (base_pad .. "· ") or (base_pad .. "  "))
+          local left_raw = string.format("%s %s%s", pmeta.icon, title, suffix)
+          local left = prefix .. util.truncate_display(left_raw, max_left)
+          table.insert(lines, left)
+          table.insert(meta, { kind = "session", key = "session:" .. sess.id, id = sess.id })
+          if vstate then
+            table.insert(highlights, { line = #lines - 1, col = 0, end_col = #prefix, hl = "WomniVisible" })
+          end
+          table.insert(extmarks, {
+            line = #lines - 1,
+            virt_text = { { right_txt, ghl } },
+            virt_text_pos = "right_align",
+          })
+        end
       end
     end
   end
 
-  git.refresh_spaces(function()
-    if is_open then
-      M.render()
-    end
-  end)
+  -- Bottom Herdr-style Agents section
+  local b_lines = {}
+  local b_meta = {}
+  local b_extmarks = {}
+  local b_highlights = {}
 
-  for _, entry in ipairs(ordered) do
-    local sp = entry.space
-    local is_child = entry.is_child
-    local indent = is_child and "  └ " or ""
-    local arrow = sp.collapsed and (icons.collapsed or "▸") or (icons.expanded or "▾")
-    local counts = M.space_counts(sp.id)
-    local summary = format_space_summary(counts)
-    local git_badge = git.format_badge(git.get_status(sp.dir))
-    local line_raw = string.format("%s%s %s", indent, arrow, sp.name)
-    if git_badge ~= "" then
-      line_raw = line_raw .. " " .. git_badge
-    end
-    if summary ~= "" then
-      line_raw = line_raw .. " · " .. summary
-    end
-    local max_sp_width = math.max(8, width - 5)
-    local line = util.truncate_display(line_raw, max_sp_width)
-    local hl = "WomniSpaceName"
-    if counts.needs_you > 0 then
-      hl = "WomniNeedsYou"
-    end
-    local add_start = math.max(4, width - 2)
-    local arrow_end_col = is_child and 6 or 2
-    table.insert(lines, line)
-    table.insert(meta, { kind = "space", key = "space:" .. sp.id, id = sp.id, add_cols = { add_start, width }, arrow_end_col = arrow_end_col })
-    table.insert(highlights, { line = #lines - 1, col = 0, end_col = #line, hl = hl })
-    table.insert(extmarks, {
-      line = #lines - 1,
-      virt_text = { { "[+]", "WomniAction" } },
-      virt_text_pos = "right_align",
-    })
+  local collapsed = store.state.agents_section_collapsed == true
+  local arrow = collapsed and (icons.collapsed or "▸") or (icons.expanded or "▾")
+  local section_hdr = string.format("%s Agents %d", arrow, #matched_agents)
+  table.insert(b_lines, section_hdr)
+  table.insert(b_meta, { kind = "agents_section", key = "section:agents" })
+  table.insert(b_highlights, { line = 0, col = 0, end_col = #section_hdr, hl = "WomniHeader" })
 
-    if not sp.collapsed then
-      local sessions = store.sessions_in_space(sp.id)
-      for _, sess in ipairs(sessions) do
-        local pmeta = providers.provider_meta(providers.effective_provider(sess))
-        local glyph, ghl = status_glyph(sess.status)
-        if not providers.is_session_agent(sess) then
-          glyph = sess.status == "stopped" and (icons.stopped or "■") or "○"
-          ghl = "WomniIdle"
-        end
-        local title = M.row_title(sess)
-        local suffix = ""
-        if sess.status == "stopped" then
-          if sess.native_id and sess.native_id ~= "" then
-            suffix = " (resumable)"
-          else
-            suffix = " (stopped)"
-          end
-        end
-        local age = util.format_age(sess.updated_at or sess.created_at, now_ts)
-        local right_txt = string.format("%s %s", age, glyph)
-        local max_left = math.max(8, width - vim.fn.strdisplaywidth(right_txt) - 6 - (is_child and 2 or 0))
-        local vstate = vis[sess.id]
-        local base_pad = is_child and "    " or "  "
-        local prefix = (vstate == "focused") and (base_pad .. "▸ ") or ((vstate == "visible") and (base_pad .. "· ") or (base_pad .. "  "))
-        local left_raw = string.format("%s %s%s", pmeta.icon, title, suffix)
-        local left = prefix .. util.truncate_display(left_raw, max_left)
-        table.insert(lines, left)
-        table.insert(meta, { kind = "session", key = "session:" .. sess.id, id = sess.id })
-        if vstate then
-          table.insert(highlights, { line = #lines - 1, col = 0, end_col = #prefix, hl = "WomniVisible" })
-        end
-        table.insert(extmarks, {
-          line = #lines - 1,
-          virt_text = { { right_txt, ghl } },
+  if collapsed then
+    local n_needs, n_working, n_done = 0, 0, 0
+    for _, sess in ipairs(matched_agents) do
+      if sess.status == "needs_you" then
+        n_needs = n_needs + 1
+      elseif sess.status == "working" then
+        n_working = n_working + 1
+      elseif sess.status == "done" then
+        n_done = n_done + 1
+      end
+    end
+    local badge_parts = {}
+    local badge_hl = "WomniDim"
+    if n_needs > 0 then
+      table.insert(badge_parts, string.format("%s %d", icons.needs_you or "!", n_needs))
+      badge_hl = "WomniNeedsYou"
+    end
+    if #unmatched > 0 then
+      table.insert(badge_parts, string.format("%s %d", icons.warn or "⚠", #unmatched))
+      if badge_hl == "WomniDim" then
+        badge_hl = "WomniUnmatchedWarn"
+      end
+    end
+    if n_working > 0 then
+      local frames = icons.spinner or { "⠋" }
+      local spin = frames[((spinner_idx - 1) % #frames) + 1]
+      table.insert(badge_parts, string.format("%s %d", spin, n_working))
+      if badge_hl == "WomniDim" then
+        badge_hl = "WomniWorking"
+      end
+    end
+    if n_done > 0 then
+      table.insert(badge_parts, string.format("%s %d", icons.done or "✓", n_done))
+      if badge_hl == "WomniDim" then
+        badge_hl = "WomniDone"
+      end
+    end
+    if #badge_parts > 0 then
+      local badge = table.concat(badge_parts, " · ")
+      local avail = width - vim.fn.strdisplaywidth(section_hdr) - 1
+      if avail >= 3 then
+        table.insert(b_extmarks, {
+          line = 0,
+          virt_text = { { util.truncate_display(badge, avail), badge_hl } },
           virt_text_pos = "right_align",
         })
       end
     end
+  else
+    append_agents_body(b_lines, b_meta, b_extmarks, b_highlights, width, now_ts, vis, matched_agents, unmatched, {
+      key_prefix = "agent_pane:",
+      compact = true,
+    })
+  end
+
+  local top_count = #lines
+  local bottom_count = #b_lines
+  local wh = math.max(1, win_height or 24)
+  local bottom_slot
+  if collapsed then
+    bottom_slot = bottom_count
+  else
+    local target_bottom = math.max(bottom_count, math.max(6, math.min(14, math.floor(wh * 0.35))))
+    local max_no_overflow = math.max(bottom_count, wh - top_count - 2)
+    bottom_slot = math.min(target_bottom, max_no_overflow)
+  end
+  local gap = math.max(1, wh - top_count - 1 - bottom_slot)
+
+  for i = 1, gap do
+    table.insert(lines, "")
+    table.insert(meta, { kind = "spacer", key = "spacer:agents_gap:" .. i })
+  end
+
+  local divider = string.rep("─", math.max(4, width))
+  table.insert(lines, divider)
+  table.insert(meta, { kind = "divider", key = "divider:agents" })
+  table.insert(highlights, { line = #lines - 1, col = 0, end_col = #divider, hl = "WomniDim" })
+
+  local base_offset = #lines
+  for i = 1, #b_lines do
+    table.insert(lines, b_lines[i])
+    table.insert(meta, b_meta[i])
+  end
+  for _, h in ipairs(b_highlights) do
+    table.insert(highlights, { line = h.line + base_offset, col = h.col, end_col = h.end_col, hl = h.hl })
+  end
+  for _, em in ipairs(b_extmarks) do
+    table.insert(extmarks, { line = em.line + base_offset, virt_text = em.virt_text, virt_text_pos = em.virt_text_pos })
+  end
+
+  local tail = math.max(0, bottom_slot - bottom_count)
+  for i = 1, tail do
+    table.insert(lines, "")
+    table.insert(meta, { kind = "spacer", key = "spacer:agents_tail:" .. i })
   end
 
   return lines, meta, extmarks, highlights
@@ -550,37 +853,42 @@ function M.has_clickable_row(line, col)
     return false
   end
   if item.kind == "header" then
-    if not col or not item.add_cols then
+    if not col then
       return false
     end
-    return col >= item.add_cols[1] and col <= item.add_cols[2]
+    if item.add_cols and col >= item.add_cols[1] and col <= item.add_cols[2] then
+      return true
+    end
+    if item.switch_cols and col >= item.switch_cols[1] and col <= item.switch_cols[2] then
+      return true
+    end
+    return false
   end
-  return item.kind == "session"
+  return item.kind == "brand"
+    or item.kind == "session"
     or item.kind == "space"
     or item.kind == "new_space_action"
+    or item.kind == "agents_section"
     or item.kind == "unmatched_item"
     or item.kind == "unmatched_group"
     or item.kind == "status_group"
 end
 
-function M.has_right_clickable_row(line)
-  local item = row_meta[line]
-  if not item then
-    return false
-  end
-  return item.kind == "space" or item.kind == "session"
+function M.has_right_clickable_row(_line)
+  return true
 end
 
 function M.right_click_line(win, line, opts)
-  local item = row_meta[line]
-  if not item then
-    return false
-  end
-  if win and vim.api.nvim_win_is_valid(win) then
-    pcall(vim.api.nvim_win_set_cursor, win, { line, 0 })
-  end
-  if item.key then
-    selected_key = item.key
+  local item = (line and line >= 1) and row_meta[line] or nil
+  if item then
+    if win and vim.api.nvim_win_is_valid(win) then
+      pcall(vim.api.nvim_win_set_cursor, win, { line, 0 })
+    end
+    if item.key then
+      selected_key = item.key
+    end
+  else
+    item = { kind = "sidebar" }
   end
   if callbacks.open_context then
     callbacks.open_context(item, {
@@ -605,7 +913,17 @@ function M.activate_line(win, line, col, opts)
   if item.key then
     selected_key = item.key
   end
-  if item.kind == "header" then
+  if item.kind == "brand" and callbacks.open_menu then
+    callbacks.open_menu()
+    return true
+  elseif item.kind == "header" then
+    if col and item.switch_cols and col >= item.switch_cols[1] and col <= item.switch_cols[2] then
+      if callbacks.toggle_view then
+        callbacks.toggle_view()
+        return true
+      end
+      return false
+    end
     if item.add_cols and (not col or (col >= item.add_cols[1] and col <= item.add_cols[2])) then
       if item.key == "header:spaces" and callbacks.new_space then
         callbacks.new_space()
@@ -639,6 +957,11 @@ function M.activate_line(win, line, col, opts)
       callbacks.switch_space(item.id)
       return true
     end
+  elseif item.kind == "agents_section" then
+    store.state.agents_section_collapsed = not store.state.agents_section_collapsed
+    store.save()
+    M.render()
+    return true
   elseif item.kind == "unmatched_item" and callbacks.open_review then
     callbacks.open_review({ select_tmux = item.tmux_name })
     return true
@@ -696,6 +1019,10 @@ local function setup_keymaps(buf)
         store.save()
         M.render()
       end
+    elseif item.kind == "agents_section" then
+      store.state.agents_section_collapsed = not store.state.agents_section_collapsed
+      store.save()
+      M.render()
     elseif item.kind == "unmatched_group" then
       store.state.unmatched_collapsed = not store.state.unmatched_collapsed
       store.save()
@@ -846,14 +1173,7 @@ local function ensure_buf()
           end
           if not vim.api.nvim_tabpage_is_valid(closed_tab) then
             -- Whole tab closed via :tabclose; keep sidebar alive in remaining tabs
-            local any_other = false
-            for _, tab in ipairs(vim.api.nvim_list_tabpages()) do
-              if M.find_win_in_tab(tab) then
-                any_other = true
-                break
-              end
-            end
-            if any_other then
+            if #vim.api.nvim_list_tabpages() >= 1 then
               is_open = true
               M.sync_tab(vim.api.nvim_get_current_tabpage())
               ensure_timer()
@@ -863,7 +1183,7 @@ local function ensure_buf()
             closing_guard = true
             for _, tab in ipairs(vim.api.nvim_list_tabpages()) do
               local win = M.find_win_in_tab(tab)
-              if win and vim.api.nvim_win_is_valid(win) and #vim.api.nvim_tabpage_list_wins(tab) > 1 then
+              if win and vim.api.nvim_win_is_valid(win) and count_non_floating_wins(tab) > 1 then
                 pcall(vim.api.nvim_win_close, win, true)
               end
             end
@@ -885,6 +1205,8 @@ function M.on_win_resized()
   local win = M.find_win_in_tab(vim.api.nvim_get_current_tabpage())
   if win and vim.api.nvim_win_is_valid(win) then
     local w = vim.api.nvim_win_get_width(win)
+    local h = vim.api.nvim_win_get_height(win)
+    local persisted = false
     if w >= 16 and w ~= store.state.sidebar_width then
       store.state.sidebar_width = w
       for _, tab in ipairs(vim.api.nvim_list_tabpages()) do
@@ -893,7 +1215,13 @@ function M.on_win_resized()
           pcall(vim.api.nvim_win_set_width, other, w)
         end
       end
-      store.save()
+      persisted = true
+    end
+    if w ~= last_rendered_width or h ~= last_rendered_height then
+      M.render()
+    end
+    if persisted then
+      schedule_resize_save()
     end
   end
 end
@@ -931,11 +1259,17 @@ function M.render()
   local width = (cur_win and vim.api.nvim_win_is_valid(cur_win))
     and vim.api.nvim_win_get_width(cur_win)
     or (store.state.sidebar_width or config.get().sidebar_width or 36)
+  local win_height = (cur_win and vim.api.nvim_win_is_valid(cur_win))
+    and vim.api.nvim_win_get_height(cur_win)
+    or math.max(20, vim.o.lines - 4)
+  last_rendered_width = width
+  last_rendered_height = win_height
+  last_rendered_working = false
 
   local now_ts = util.now()
   local lines, meta, extmarks, highlights
   if store.state.sidebar_view == "spaces" then
-    lines, meta, extmarks, highlights = build_spaces_lines(width, now_ts)
+    lines, meta, extmarks, highlights = build_spaces_lines(width, now_ts, win_height)
   else
     lines, meta, extmarks, highlights = build_agents_lines(width, now_ts)
   end
@@ -985,20 +1319,21 @@ function M.sync_tab(tabpage)
 
   sync_guard = true
   local ok, err = pcall(function()
+    local width = store.state.sidebar_width or config.get().sidebar_width or 36
+    local safe_width = math.min(width, math.max(12, vim.o.columns - 15))
     local existing = M.find_win_in_tab(tab)
     if existing then
       local buf = ensure_buf()
       if vim.api.nvim_win_get_buf(existing) ~= buf then
         vim.api.nvim_win_set_buf(existing, buf)
       end
-      pcall(vim.api.nvim_win_set_width, existing, store.state.sidebar_width or config.get().sidebar_width)
+      pcall(vim.api.nvim_win_set_width, existing, safe_width)
+      apply_sidebar_win_opts(existing)
       M.render()
       return
     end
     local prev_win = vim.api.nvim_get_current_win()
     local buf = ensure_buf()
-    local width = store.state.sidebar_width or config.get().sidebar_width or 36
-    local safe_width = math.min(width, math.max(12, vim.o.columns - 15))
     local ok_open, sb_win = pcall(vim.api.nvim_open_win, buf, false, {
       split = "left",
       win = -1,
@@ -1007,16 +1342,7 @@ function M.sync_tab(tabpage)
     if not ok_open or not sb_win then
       return
     end
-    vim.wo[sb_win].number = false
-    vim.wo[sb_win].relativenumber = false
-    vim.wo[sb_win].signcolumn = "no"
-    vim.wo[sb_win].foldcolumn = "0"
-    vim.wo[sb_win].statuscolumn = ""
-    vim.wo[sb_win].winfixwidth = true
-    vim.wo[sb_win].wrap = false
-    vim.wo[sb_win].cursorline = true
-    vim.wo[sb_win].spell = false
-    vim.wo[sb_win].list = false
+    apply_sidebar_win_opts(sb_win)
     M.render()
     if prev_win and vim.api.nvim_win_is_valid(prev_win) then
       vim.api.nvim_set_current_win(prev_win)
@@ -1032,7 +1358,13 @@ function M.open(opts)
   opts = opts or {}
   is_open = true
   M.sync_tab(vim.api.nvim_get_current_tabpage())
-  M.render()
+  if store.state.sidebar_view == "spaces" then
+    git.refresh_spaces(function()
+      if is_open then
+        M.render()
+      end
+    end)
+  end
   if opts.focus then
     local win = M.find_win_in_tab(vim.api.nvim_get_current_tabpage())
     if win and vim.api.nvim_win_is_valid(win) then
@@ -1059,11 +1391,8 @@ function M.close()
   closing_guard = true
   for _, tab in ipairs(vim.api.nvim_list_tabpages()) do
     local win = M.find_win_in_tab(tab)
-    if win and vim.api.nvim_win_is_valid(win) then
-      local wins_in_tab = vim.api.nvim_tabpage_list_wins(tab)
-      if #wins_in_tab > 1 then
-        pcall(vim.api.nvim_win_close, win, true)
-      end
+    if win and vim.api.nvim_win_is_valid(win) and count_non_floating_wins(tab) > 1 then
+      pcall(vim.api.nvim_win_close, win, true)
     end
   end
   closing_guard = false
@@ -1080,6 +1409,11 @@ end
 function M.toggle_view()
   if store.state.sidebar_view == "agents" then
     store.state.sidebar_view = "spaces"
+    git.refresh_spaces(function()
+      if is_open then
+        M.render()
+      end
+    end)
   else
     store.state.sidebar_view = "agents"
   end
@@ -1112,11 +1446,15 @@ end
 
 function M.reset()
   stop_timer()
+  stop_resize_timer()
   vim.api.nvim_clear_autocmds({ group = sb_augroup })
   is_open = false
   row_meta = {}
   selected_key = nil
   spinner_idx = 1
+  last_rendered_working = false
+  last_rendered_width = nil
+  last_rendered_height = nil
   if sidebar_buf and vim.api.nvim_buf_is_valid(sidebar_buf) then
     pcall(vim.api.nvim_buf_delete, sidebar_buf, { force = true })
   end

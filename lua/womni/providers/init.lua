@@ -81,9 +81,13 @@ function M.apply_event(sess, ev, opts)
   end
   local dry_run = opts and opts.dry_run
   local ev_lower = tostring(ev.event or ""):lower()
-  if sess.provider == "shell" and type(ev.provider) == "string" and ev.provider ~= "" then
-    local ev_prov = ev.provider:lower()
-    if ev_lower ~= "sessionend" and M.is_agent(ev_prov) and sess.active_provider ~= ev_prov then
+  if sess.provider == "shell" then
+    local ev_prov = (type(ev.provider) == "string" and ev.provider ~= "") and ev.provider:lower() or nil
+    if ev_lower == "sessionend" then
+      if sess.active_provider and ev_prov and ev_prov ~= sess.active_provider then
+        return false
+      end
+    elseif ev_prov and M.is_agent(ev_prov) and sess.active_provider ~= ev_prov then
       if sess.active_provider == "copilot" and not dry_run then
         copilot.stop_watch(sess.id)
       end
@@ -91,6 +95,12 @@ function M.apply_event(sess, ev, opts)
       sess.copilot_events_offset = nil
       sess.pending_requests = nil
       sess.active_request_id = nil
+      sess.needs_you_since = nil
+      sess.needs_you_reason = nil
+      sess.needs_you_source = nil
+      sess.pre_title_status = nil
+      sess.last_turn_id = nil
+      sess.status = "initial"
       sess.active_provider = ev_prov
     end
   end
@@ -106,6 +116,10 @@ function M.apply_event(sess, ev, opts)
     sess.copilot_events_offset = nil
     sess.pending_requests = nil
     sess.active_request_id = nil
+    require("womni.status").transition(sess, "idle", {
+      ts = tonumber(ev.ts) or require("womni.util").now(),
+      silent = opts and opts.silent,
+    })
     if not dry_run then
       require("womni.store").notify()
     end
@@ -161,6 +175,9 @@ function M.on_session_stopped(sess)
   if sess.provider == "copilot" or sess.active_provider == "copilot" then
     copilot.stop_watch(sess.id)
   end
+  sess.pending_requests = nil
+  sess.active_request_id = nil
+  sess.active_provider = nil
 end
 
 function M.stop_all_watches()

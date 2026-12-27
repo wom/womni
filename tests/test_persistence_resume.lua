@@ -294,4 +294,82 @@ H.test("apply_layout_node does not leak listed [No Name] buffers", function()
   H.assert_eq(after, before, "layout restore did not leak listed [No Name] buffers")
 end)
 
+H.test("wave 2 persistence & tmux: unmatched_collapsed false, force save recovery, refresh full merge, tmux guards", function()
+  local env_w2 = H.new_temp_env()
+  H.setup_fresh_womni(env_w2)
+  local sp = spaces.create_space("w2-sp", env_w2.space_a)
+  store.state.unmatched_collapsed = true
+  H.assert_true(store.save())
+  local path = require("womni.config").store_path()
+  H.assert_eq(util.read_json(path).unmatched_collapsed, true, "unmatched_collapsed persisted true")
+
+  store.state.unmatched_collapsed = false
+  H.assert_true(store.save())
+  H.assert_eq(util.read_json(path).unmatched_collapsed, false, "unmatched_collapsed persisted false")
+
+  -- refresh adopts Space layout and top-level sidebar_width
+  local disk = util.read_json(path)
+  disk.sidebar_width = 48
+  disk.spaces[1].layout = { kind = "leaf", pane = { kind = "empty" } }
+  util.atomic_write_json(path, disk)
+  H.assert_true(store.refresh(path))
+  H.assert_eq(store.state.sidebar_width, 48, "refresh adopted sidebar_width")
+  H.assert_eq(store.get_space(sp.id).layout.kind, "leaf", "refresh adopted Space layout")
+  sp.collapsed = true
+  H.assert_true(store.save())
+  H.assert_eq(util.read_json(path).sidebar_width, 48, "save did not clobber refreshed sidebar_width")
+
+  -- force save overwrites corrupt JSON and clears state_unreadable
+  util.atomic_write_file(path, "{bad json")
+  H.assert_false(store.load(path))
+  H.assert_true(store.is_unreadable())
+  H.assert_true(store.save(path, { force = true }), "force save succeeds on corrupt JSON")
+  H.assert_false(store.is_unreadable(), "state_unreadable cleared after force save")
+
+  -- tmux create_session empty cmd fallback & guarded validations
+  local tmux = require("womni.tmux")
+  local captured_argv = nil
+  tmux.set_runner(function(argv)
+    captured_argv = argv
+    return { code = 0, stdout = "", stderr = "" }
+  end)
+  H.assert_true(tmux.create_session({ session_id = "s_empty", space_id = "sp1", run_id = "r1", provider = "shell", cwd = env_w2.space_a, cmd = nil }))
+  local dash_idx = nil
+  for i, a in ipairs(captured_argv) do
+    if a == "--" then dash_idx = i break end
+  end
+  H.assert_true(dash_idx ~= nil and captured_argv[dash_idx + 1] ~= ";", "create_session provides shell cmd when opts.cmd is nil")
+  local ok_e = tmux.kill_session_guarded({ name = "", run_id = "r1", session_id = "s1", space_id = "sp1", attached = 0 })
+  H.assert_false(ok_e, "kill_session_guarded rejects empty name")
+  local ok_m = tmux.kill_session_guarded({ name = "womni-r1", run_id = "r1", session_id = "s1", space_id = "sp1", attached = 2 })
+  H.assert_false(ok_m, "kill_session_guarded rejects attached > 1")
+  local ok_c = tmux.claim_session_guarded({
+    name = "womni-r1",
+    run_id = "",
+    old_session_id = "",
+    old_space_id = "",
+    new_session_id = "s_new",
+    new_space_id = "sp_new",
+    new_run_id = "r_new",
+  })
+  H.assert_true(ok_c, "claim_session_guarded accepts new_run_id")
+  local joined = table.concat(captured_argv, " ")
+  H.assert_contains(joined, "@womni_run_id r_new", "claim_session_guarded tags @womni_run_id")
+
+  -- git rejects option-like branch names and clears deleted-dir cache
+  local git = require("womni.git")
+  local wt_bad, wt_err = git.create_worktree(env_w2.space_a, "--detach", env_w2.base)
+  H.assert_eq(wt_bad, nil, "git.create_worktree rejects leading-dash branch")
+  H.assert_contains(tostring(wt_err), "invalid", "error mentions invalid branch")
+  git.set_runner(function()
+    return { code = 124, stdout = "", stderr = "timeout" }
+  end)
+  H.assert_false(git.is_git_repo(env_w2.space_a), "timeout returns false")
+  git.set_runner(function()
+    return { code = 0, stdout = "true\n", stderr = "" }
+  end)
+  H.assert_true(git.is_git_repo(env_w2.space_a), "timeout did not poison is_git_repo cache")
+  git.set_runner(nil)
+end)
+
 H.summary("test_persistence_resume")

@@ -48,29 +48,66 @@ local function reporter_cmd(provider, event_name)
   return string.format("%s --provider %s", escaped, provider)
 end
 
-local function is_womni_entry(entry)
+local function is_json_object(tbl)
+  return type(tbl) == "table" and not (vim.islist(tbl) and #tbl > 0)
+end
+
+local function resolve_write_target(target)
+  local real = vim.uv.fs_realpath(target)
+  if real then
+    return real
+  end
+  local lstat = vim.uv.fs_lstat(target)
+  if lstat and lstat.type == "link" then
+    local link_to = vim.uv.fs_readlink(target)
+    if type(link_to) == "string" and link_to ~= "" then
+      if vim.startswith(link_to, "/") then
+        return vim.fs.normalize(link_to)
+      end
+      return vim.fs.normalize(vim.fs.joinpath(vim.fs.dirname(target), link_to))
+    end
+  end
+  return target
+end
+
+local function cmd_has_marker(cmd, marker)
+  return type(cmd) == "string" and cmd:find(marker, 1, true) ~= nil
+end
+
+local function is_leaf_womni_hook(h, marker)
+  if type(h) ~= "table" then
+    return false
+  end
+  return cmd_has_marker(h.command, marker) or cmd_has_marker(h.bash, marker)
+end
+
+local function is_womni_entry(entry, marker)
+  local m = marker or MARKER
   if type(entry) ~= "table" then
     return false
   end
-  if type(entry.command) == "string" and entry.command:find(MARKER, 1, true) then
-    return true
-  end
-  if type(entry.bash) == "string" and entry.bash:find(MARKER, 1, true) then
+  if is_leaf_womni_hook(entry, m) then
     return true
   end
   if type(entry.hooks) == "table" then
     for _, h in ipairs(entry.hooks) do
-      if type(h) == "table" then
-        if type(h.command) == "string" and h.command:find(MARKER, 1, true) then
-          return true
-        end
-        if type(h.bash) == "string" and h.bash:find(MARKER, 1, true) then
-          return true
-        end
+      if is_leaf_womni_hook(h, m) then
+        return true
       end
     end
   end
   return false
+end
+
+local function is_current_womni_entry(entry)
+  local rpath = config.get().reporter_path
+  if not is_womni_entry(entry, MARKER) then
+    return false
+  end
+  if type(rpath) == "string" and rpath ~= "" then
+    return is_womni_entry(entry, rpath)
+  end
+  return true
 end
 
 local function filter_non_womni(list)
@@ -79,7 +116,26 @@ local function filter_non_womni(list)
     return out
   end
   for _, entry in ipairs(list) do
-    if not is_womni_entry(entry) then
+    if type(entry) == "table" and not is_leaf_womni_hook(entry, MARKER) and type(entry.hooks) == "table" then
+      local kept_hooks = {}
+      local removed = false
+      for _, h in ipairs(entry.hooks) do
+        if is_leaf_womni_hook(h, MARKER) then
+          removed = true
+        else
+          table.insert(kept_hooks, h)
+        end
+      end
+      if #kept_hooks > 0 then
+        if removed then
+          local copy = vim.deepcopy(entry)
+          copy.hooks = kept_hooks
+          table.insert(out, copy)
+        else
+          table.insert(out, entry)
+        end
+      end
+    elseif not is_womni_entry(entry, MARKER) then
       table.insert(out, entry)
     end
   end
@@ -91,12 +147,12 @@ function M.setup_codex(path)
   local existing = {}
   if util.file_exists(target) then
     local parsed, rerr = util.read_json(target)
-    if type(parsed) ~= "table" then
+    if not is_json_object(parsed) then
       return false, "refusing to overwrite unreadable/malformed codex hooks: " .. tostring(rerr or "expected JSON object")
     end
     existing = parsed
   end
-  if type(existing.hooks) ~= "table" then
+  if not is_json_object(existing.hooks) then
     existing.hooks = {}
   end
   for _, ev in ipairs(CODEX_EVENTS) do
@@ -111,7 +167,7 @@ function M.setup_codex(path)
     })
     existing.hooks[ev] = entries
   end
-  return util.atomic_write_json(vim.uv.fs_realpath(target) or target, existing)
+  return util.atomic_write_json(resolve_write_target(target), existing)
 end
 
 function M.setup_copilot(path)
@@ -119,7 +175,7 @@ function M.setup_copilot(path)
   local existing = {}
   if util.file_exists(target) then
     local parsed, rerr = util.read_json(target)
-    if type(parsed) ~= "table" then
+    if not is_json_object(parsed) then
       return false, "refusing to overwrite unreadable/malformed copilot hooks: " .. tostring(rerr or "expected JSON object")
     end
     existing = parsed
@@ -127,7 +183,7 @@ function M.setup_copilot(path)
   if existing.version == nil then
     existing.version = 1
   end
-  if type(existing.hooks) ~= "table" then
+  if not is_json_object(existing.hooks) then
     existing.hooks = {}
   end
   for _, ev in ipairs(COPILOT_EVENTS) do
@@ -140,7 +196,7 @@ function M.setup_copilot(path)
     })
     existing.hooks[ev] = entries
   end
-  return util.atomic_write_json(vim.uv.fs_realpath(target) or target, existing)
+  return util.atomic_write_json(resolve_write_target(target), existing)
 end
 
 function M.setup_agy(path)
@@ -148,7 +204,7 @@ function M.setup_agy(path)
   local existing = {}
   if util.file_exists(target) then
     local parsed, rerr = util.read_json(target)
-    if type(parsed) ~= "table" then
+    if not is_json_object(parsed) then
       return false, "refusing to overwrite unreadable/malformed agy hooks: " .. tostring(rerr or "expected JSON object")
     end
     existing = parsed
@@ -171,7 +227,7 @@ function M.setup_agy(path)
     end
   end
   existing.womni = bucket
-  return util.atomic_write_json(vim.uv.fs_realpath(target) or target, existing)
+  return util.atomic_write_json(resolve_write_target(target), existing)
 end
 
 function M.setup_all(opts)
@@ -192,7 +248,7 @@ local function list_has_womni(list)
     return false
   end
   for _, entry in ipairs(list) do
-    if is_womni_entry(entry) then
+    if is_current_womni_entry(entry) then
       return true
     end
   end
@@ -263,11 +319,15 @@ function M.outdated_installed()
 end
 
 function M.is_provider_installed(provider)
-  if provider ~= "codex" and provider ~= "copilot" and provider ~= "agy" then
-    return true
+  local h = config.get().hooks
+  if provider == "codex" then
+    return has_womni_in_codex(h.codex_path)
+  elseif provider == "copilot" then
+    return has_womni_in_copilot(h.copilot_path)
+  elseif provider == "agy" then
+    return has_womni_in_agy(h.agy_path)
   end
-  local status = M.check_hooks()
-  return status[provider] ~= nil and status[provider].installed == true
+  return true
 end
 
 return M

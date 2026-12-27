@@ -1,15 +1,22 @@
 local M = {}
 
+local function home_dir()
+  if type(vim.env.HOME) == "string" and vim.env.HOME ~= "" then
+    return vim.env.HOME
+  end
+  return vim.uv.os_homedir() or ""
+end
+
 local function copilot_home_dir()
   local env_home = vim.env.COPILOT_HOME
   if type(env_home) == "string" and env_home ~= "" then
-    return env_home
+    return vim.fs.normalize(env_home)
   end
-  return vim.fs.joinpath(vim.env.HOME or "", ".copilot")
+  return vim.fs.joinpath(home_dir(), ".copilot")
 end
 
 local function default_hooks()
-  local home = vim.env.HOME or ""
+  local home = home_dir()
   return {
     codex_path = vim.fs.joinpath(home, ".codex", "hooks.json"),
     copilot_path = vim.fs.joinpath(copilot_home_dir(), "hooks", "womni.json"),
@@ -20,7 +27,7 @@ end
 function M.defaults()
   local state_dir = vim.fs.joinpath(vim.fn.stdpath("state"), "womni")
   return {
-    default_view = "agents",
+    default_view = "spaces",
     open_mode = "reuse",
     pane_right_click = true,
     sidebar_width = 36,
@@ -53,6 +60,7 @@ function M.defaults()
       needs_you = "!",
       done = "✓",
       idle = "○",
+      initial = "◌",
       unknown = "?",
       stopped = "■",
       warn = "⚠",
@@ -65,15 +73,31 @@ end
 
 M.options = M.defaults()
 
-local function resolve_paths(opts)
-  if not opts.journal_dir or opts.journal_dir == "" then
-    opts.journal_dir = vim.fs.joinpath(opts.state_dir, "journal")
+local function normalize_opt_path(p)
+  if type(p) == "string" and p ~= "" then
+    return vim.fs.normalize(p)
   end
-  if not opts.reporter_path or opts.reporter_path == "" then
+  return p
+end
+
+local function resolve_paths(opts)
+  opts.state_dir = normalize_opt_path(opts.state_dir)
+  opts.worktree_dir = normalize_opt_path(opts.worktree_dir)
+  opts.copilot_state_dir = normalize_opt_path(opts.copilot_state_dir)
+  if type(opts.hooks) == "table" then
+    opts.hooks.codex_path = normalize_opt_path(opts.hooks.codex_path)
+    opts.hooks.copilot_path = normalize_opt_path(opts.hooks.copilot_path)
+    opts.hooks.agy_path = normalize_opt_path(opts.hooks.agy_path)
+  end
+  if type(opts.reporter_path) == "string" and opts.reporter_path ~= "" then
+    opts.reporter_path = vim.fs.normalize(opts.reporter_path)
+  else
     local src = debug.getinfo(1, "S").source
     if type(src) == "string" and src:sub(1, 1) == "@" then
-      local root = vim.fs.dirname(vim.fs.dirname(vim.fs.dirname(src:sub(2))))
-      opts.reporter_path = vim.fs.joinpath(root, "bin", "womni-report")
+      local raw_src = src:sub(2)
+      local abs_src = vim.uv.fs_realpath(raw_src) or vim.fn.fnamemodify(raw_src, ":p")
+      local root = vim.fs.dirname(vim.fs.dirname(vim.fs.dirname(abs_src)))
+      opts.reporter_path = vim.fs.normalize(vim.fs.joinpath(root, "bin", "womni-report"))
     end
   end
   return opts
@@ -99,32 +123,37 @@ function M.tmux_conf_path()
 end
 
 function M.journal_dir()
-  return M.get().journal_dir
+  local opts = M.get()
+  if type(opts.journal_dir) == "string" and opts.journal_dir ~= "" then
+    return vim.fs.normalize(opts.journal_dir)
+  end
+  return vim.fs.joinpath(opts.state_dir, "journal")
 end
 
 function M.setup_highlights()
   local set = vim.api.nvim_set_hl
-  set(0, "WomniHeader", { default = true, bold = true, link = "Title" })
-  set(0, "WomniNeedsYou", { default = true, bold = true, link = "WarningMsg" })
-  set(0, "WomniWorking", { default = true, bold = true, link = "DiagnosticInfo" })
-  set(0, "WomniDone", { default = true, bold = true, link = "DiagnosticOk" })
+  set(0, "WomniHeader", { default = true, link = "Title" })
+  set(0, "WomniNeedsYou", { default = true, link = "WarningMsg" })
+  set(0, "WomniWorking", { default = true, link = "DiagnosticInfo" })
+  set(0, "WomniDone", { default = true, link = "DiagnosticOk" })
   set(0, "WomniIdle", { default = true, link = "Comment" })
+  set(0, "WomniInitial", { default = true, link = "Comment" })
   set(0, "WomniUnknown", { default = true, link = "Comment" })
   set(0, "WomniStopped", { default = true, link = "Comment" })
-  set(0, "WomniUnmatchedWarn", { default = true, bold = true, link = "WarningMsg" })
-  set(0, "WomniSpaceName", { default = true, bold = true, link = "Title" })
-  set(0, "WomniAction", { default = true, bold = true, link = "Special" })
-  set(0, "WomniVisible", { default = true, bold = true, link = "Special" })
+  set(0, "WomniUnmatchedWarn", { default = true, link = "WarningMsg" })
+  set(0, "WomniSpaceName", { default = true, link = "Title" })
+  set(0, "WomniAction", { default = true, link = "Special" })
+  set(0, "WomniVisible", { default = true, link = "Special" })
   set(0, "WomniDim", { default = true, link = "NonText" })
-  set(0, "WomniSplash1", { default = true, bold = true, link = "Keyword" })
-  set(0, "WomniSplash2", { default = true, bold = true, link = "Title" })
-  set(0, "WomniSplash3", { default = true, bold = true, link = "Function" })
-  set(0, "WomniSplash4", { default = true, bold = true, link = "DiagnosticInfo" })
-  set(0, "WomniSplash5", { default = true, bold = true, link = "DiagnosticOk" })
-  set(0, "WomniSplash6", { default = true, bold = true, link = "Special" })
+  set(0, "WomniSplash1", { default = true, link = "Keyword" })
+  set(0, "WomniSplash2", { default = true, link = "Title" })
+  set(0, "WomniSplash3", { default = true, link = "Function" })
+  set(0, "WomniSplash4", { default = true, link = "DiagnosticInfo" })
+  set(0, "WomniSplash5", { default = true, link = "DiagnosticOk" })
+  set(0, "WomniSplash6", { default = true, link = "Special" })
   set(0, "WomniSplashShadow", { default = true, link = "NonText" })
-  set(0, "WomniSplashSub", { default = true, italic = true, link = "Comment" })
-  set(0, "WomniSplashKey", { default = true, bold = true, link = "Special" })
+  set(0, "WomniSplashSub", { default = true, link = "Comment" })
+  set(0, "WomniSplashKey", { default = true, link = "Special" })
   set(0, "WomniSplashOrnament", { default = true, link = "Special" })
 end
 

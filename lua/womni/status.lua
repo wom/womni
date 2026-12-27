@@ -75,6 +75,12 @@ function M.is_session_actively_viewed(sess)
   return vim.api.nvim_win_get_buf(win) == sess.bufnr
 end
 
+function M.emit_transition(sess, prev, target, opts)
+  if prev ~= target and not (opts and opts.silent) and transition_listener then
+    pcall(transition_listener, sess, prev, target, opts)
+  end
+end
+
 function M.transition(sess, new_status, opts)
   if not sess then
     return false
@@ -132,9 +138,7 @@ function M.transition(sess, new_status, opts)
     sess.done_since = nil
   end
 
-  if prev ~= target and not opts.silent and transition_listener then
-    pcall(transition_listener, sess, prev, target, opts)
-  end
+  M.emit_transition(sess, prev, target, opts)
 
   return prev ~= target
 end
@@ -173,7 +177,7 @@ local function list_with_status(target_status, ts_field)
     local eff = (sess.provider == "shell" and type(sess.active_provider) == "string" and sess.active_provider ~= "")
       and sess.active_provider
       or sess.provider
-    if eff ~= "shell" and sess.status == target_status then
+    if eff ~= "shell" and sess.status == target_status and not sess.attached_elsewhere and not sess.uncertain_owner then
       table.insert(candidates, sess)
     end
   end

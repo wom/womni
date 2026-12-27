@@ -214,14 +214,25 @@ function M.source_config(conf_path)
   return true, nil
 end
 
+local config_synced = false
+
+local function is_safe_id(val)
+  return type(val) == "string" and val:match("^[%w._-]*$") ~= nil
+end
+
+local function is_nonempty_safe_id(val)
+  return type(val) == "string" and val:match("^[%w._-]+$") ~= nil
+end
+
 function M.sync_config()
   local conf_path, conf_err, conf_changed = M.ensure_config()
   if not conf_path then
     return nil, conf_err
   end
-  if conf_changed then
+  if conf_changed or not config_synced then
     -- Reload config into any already-running dedicated server (no-op if no server exists yet)
-    M.source_config(conf_path)
+    local ok_src = M.source_config(conf_path)
+    config_synced = ok_src == true
   end
   return conf_path, nil
 end
@@ -233,6 +244,9 @@ function M.create_session(opts)
   end
 
   local name = opts.tmux_session or M.session_name(opts.session_id)
+  if not is_nonempty_safe_id(name) then
+    return false, "invalid tmux session name"
+  end
   local argv = base_argv()
   table.insert(argv, "-f")
   table.insert(argv, conf_path)
@@ -270,14 +284,13 @@ function M.create_session(opts)
   end
 
   -- Strip outer CODEX_THREAD_ID so nested Codex sessions don't inherit parent thread identity
+  local cmd = (opts.cmd and #opts.cmd > 0) and opts.cmd or { vim.o.shell or vim.env.SHELL or "/bin/sh" }
   table.insert(argv, "env")
   table.insert(argv, "-u")
   table.insert(argv, "CODEX_THREAD_ID")
   table.insert(argv, "--")
-  if opts.cmd and #opts.cmd > 0 then
-    for _, part in ipairs(opts.cmd) do
-      table.insert(argv, escape_tmux_arg(part))
-    end
+  for _, part in ipairs(cmd) do
+    table.insert(argv, escape_tmux_arg(part))
   end
 
   -- Atomically tag session user options in the same tmux invocation
@@ -302,7 +315,7 @@ function M.create_session(opts)
   if res.code ~= 0 then
     local msg = (res.stderr ~= "" and vim.trim(res.stderr) or ("tmux new-session failed with code " .. tostring(res.code)))
     -- Clean up any half-created untagged session left if a chained set-option failed
-    if not msg:lower():find("duplicate session", 1, true) then
+    if res.code ~= 127 and res.code ~= 124 and not msg:lower():find("duplicate session", 1, true) then
       M.kill_session(name)
     end
     return false, msg
@@ -454,22 +467,40 @@ function M.list_clients(tmux_name)
   return clients, nil
 end
 
-function M.owns_client(tmux_name, client_pid, client_tty)
-  if not tmux_name or not client_pid then
-    return false
-  end
-  local clients = M.list_clients(tmux_name)
-  if not clients or #clients ~= 1 then
-    return false
-  end
-  if client_tty and client_tty ~= "" then
-    return clients[1].pid == tonumber(client_pid) and clients[1].name == tostring(client_tty)
-  end
-  return clients[1].pid == tonumber(client_pid)
-end
+function M.list_all_clients(cb)
+  local argv = base_argv()
+  table.insert(argv, "list-clients")
+  table.insert(argv, "-F")
+  table.insert(argv, "#{session_name}\t#{client_pid}\t#{client_name}")
 
-local function is_safe_id(val)
-  return type(val) == "string" and val:match("^[%w._-]*$") ~= nil
+  local function parse(res)
+    if res.code ~= 0 then
+      if is_no_server_error(res.stderr, res.code) then
+        return {}, nil
+      end
+      return nil, (res.stderr ~= "" and vim.trim(res.stderr) or ("tmux list-clients failed with code " .. tostring(res.code)))
+    end
+    local by_session = {}
+    for _, line in ipairs(vim.split(res.stdout or "", "\n", { plain = true })) do
+      if line ~= "" then
+        local sname, pid_str, cname = line:match("^([^\t]+)\t(%d+)%s*(.*)$")
+        if sname and pid_str then
+          by_session[sname] = by_session[sname] or {}
+          table.insert(by_session[sname], { pid = tonumber(pid_str), name = cname })
+        end
+      end
+    end
+    return by_session, nil
+  end
+
+  if cb then
+    run(argv, {}, function(res)
+      local map, err = parse(res)
+      cb(map, err)
+    end)
+    return nil, nil
+  end
+  return parse(run(argv))
 end
 
 local function build_identity_expr(opts)
@@ -484,7 +515,7 @@ local function build_identity_expr(opts)
 end
 
 function M.kill_session_guarded(opts)
-  if type(opts) ~= "table" or not opts.name or not is_safe_id(opts.name) then
+  if type(opts) ~= "table" or not is_nonempty_safe_id(opts.name) then
     return false, "uncertain session name"
   end
   local identity = build_identity_expr({
@@ -496,6 +527,9 @@ function M.kill_session_guarded(opts)
     return false, "uncertain session identity"
   end
   local expected_attached = tonumber(opts.attached) or 0
+  if expected_attached ~= 0 and expected_attached ~= 1 then
+    return false, "multiple clients attached"
+  end
   local cond = "#{&&:" .. identity .. ",#{==:#{session_attached}," .. tostring(expected_attached) .. "}}"
   if opts.pane_dead then
     cond = "#{&&:" .. cond .. ",#{==:#{pane_dead},1}}"
@@ -529,11 +563,14 @@ function M.kill_session_guarded(opts)
 end
 
 function M.claim_session_guarded(opts)
-  if type(opts) ~= "table" or not opts.name or not is_safe_id(opts.name) then
+  if type(opts) ~= "table" or not is_nonempty_safe_id(opts.name) then
     return false, "uncertain session name"
   end
-  if not (is_safe_id(opts.new_session_id) and is_safe_id(opts.new_space_id)) then
+  if not (is_nonempty_safe_id(opts.new_session_id) and is_nonempty_safe_id(opts.new_space_id)) then
     return false, "invalid target session/space id"
+  end
+  if opts.new_run_id ~= nil and not is_nonempty_safe_id(opts.new_run_id) then
+    return false, "invalid target run id"
   end
   local identity = build_identity_expr({
     run_id = opts.run_id or "",
@@ -551,6 +588,9 @@ function M.claim_session_guarded(opts)
     opts.name,
     opts.new_session_id
   )
+  if opts.new_run_id then
+    cmd = cmd .. string.format(" ; set-option -t '=%s:' @womni_run_id %s", opts.name, opts.new_run_id)
+  end
   local argv = base_argv()
   table.insert(argv, "if-shell")
   table.insert(argv, "-F")

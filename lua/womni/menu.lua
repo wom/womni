@@ -5,7 +5,6 @@ local sidebar = require("womni.sidebar")
 local spaces = require("womni.spaces")
 local status = require("womni.status")
 local store = require("womni.store")
-local terminal = require("womni.terminal")
 local util = require("womni.util")
 
 local M = {}
@@ -13,18 +12,17 @@ local M = {}
 local ctx_ns = vim.api.nvim_create_namespace("womni_context_menu")
 
 local current_win = nil
-local current_buf = nil
 local last_pre_menu = nil
 
 function M.close(opts)
   opts = opts or {}
   local pre = last_pre_menu
+  local win = current_win
   last_pre_menu = nil
-  if current_win and vim.api.nvim_win_is_valid(current_win) then
-    pcall(vim.api.nvim_win_close, current_win, true)
-  end
   current_win = nil
-  current_buf = nil
+  if win and vim.api.nvim_win_is_valid(win) then
+    pcall(vim.api.nvim_win_close, win, true)
+  end
   if opts.restore_mode and pre and pre.win and vim.api.nvim_win_is_valid(pre.win) then
     if pre.mode == "t" then
       pcall(vim.api.nvim_set_current_win, pre.win)
@@ -37,12 +35,153 @@ function M.is_open()
   return current_win ~= nil and vim.api.nvim_win_is_valid(current_win)
 end
 
+local function clamp_dims(desired_w, desired_h)
+  local max_vw = math.max(1, vim.o.columns - 2)
+  local max_vh = math.max(1, vim.o.lines - 3)
+  return math.min(desired_w, max_vw), math.min(desired_h, max_vh)
+end
+
+local function open_action_menu(spec)
+  local title = spec.title or " Actions "
+  local meta_lines = spec.meta_lines or {}
+  local entries = spec.entries or {}
+  local opts = spec.opts or {}
+  local restore_on_esc = spec.restore_on_esc == true
+
+  local lines = {}
+  local row_actions = {}
+  local bindings = {}
+  local max_w = math.max(spec.min_w or 24, vim.fn.strdisplaywidth(title) + 2)
+  local first_action_row = 1
+  local meta_end = 0
+  if #meta_lines > 0 then
+    for _, ml in ipairs(meta_lines) do
+      table.insert(lines, ml)
+      local w = vim.fn.strdisplaywidth(ml) + 2
+      if w > max_w then
+        max_w = w
+      end
+    end
+    meta_end = #lines
+    table.insert(lines, "")
+    first_action_row = #lines + 1
+  end
+  for _, e in ipairs(entries) do
+    if e.sep then
+      table.insert(lines, "")
+    else
+      local line = string.format(" [%s] %s", e.key, e.label)
+      table.insert(lines, line)
+      row_actions[#lines] = e.fn
+      bindings[e.key] = e.fn
+      local w = vim.fn.strdisplaywidth(line) + 2
+      if w > max_w then
+        max_w = w
+      end
+    end
+  end
+
+  local buf = vim.api.nvim_create_buf(false, true)
+  vim.bo[buf].buftype = "nofile"
+  vim.bo[buf].bufhidden = "wipe"
+  vim.bo[buf].swapfile = false
+  vim.bo[buf].filetype = "womni_menu"
+  vim.api.nvim_buf_set_lines(buf, 0, -1, false, lines)
+  vim.bo[buf].modifiable = false
+
+  if meta_end > 0 then
+    vim.api.nvim_buf_clear_namespace(buf, ctx_ns, 0, -1)
+    for i = 0, meta_end - 1 do
+      pcall(vim.api.nvim_buf_add_highlight, buf, ctx_ns, "WomniDim", i, 0, -1)
+    end
+  end
+
+  local width, height = clamp_dims(max_w, #lines)
+  local anchor_row = (opts.screenrow and opts.screenrow > 0) and opts.screenrow or math.floor((vim.o.lines - height) / 2)
+  local anchor_col = (opts.screencol and opts.screencol > 0) and opts.screencol or math.floor((vim.o.columns - width) / 2)
+  local row = math.max(0, math.min(anchor_row, math.max(0, vim.o.lines - height - 2)))
+  local col = math.max(0, math.min(anchor_col, math.max(0, vim.o.columns - width - 2)))
+
+  local ok_win, win = pcall(vim.api.nvim_open_win, buf, true, {
+    relative = "editor",
+    width = width,
+    height = height,
+    row = row,
+    col = col,
+    style = "minimal",
+    border = "rounded",
+    title = title,
+    title_pos = "left",
+  })
+  if not ok_win or not win then
+    pcall(vim.api.nvim_buf_delete, buf, { force = true })
+    return nil, nil
+  end
+  vim.wo[win][0].cursorline = true
+  pcall(vim.api.nvim_win_set_cursor, win, { first_action_row, 0 })
+
+  current_win = win
+  local fired = false
+
+  local function run_fn(fn)
+    if fired or current_win ~= win or not fn then
+      return
+    end
+    fired = true
+    M.close()
+    fn()
+  end
+
+  for key, fn in pairs(bindings) do
+    vim.keymap.set("n", key, function()
+      run_fn(fn)
+    end, { buffer = buf, silent = true, nowait = true })
+  end
+
+  vim.keymap.set("n", "<CR>", function()
+    if current_win ~= win or not vim.api.nvim_win_is_valid(win) then
+      return
+    end
+    local r = vim.api.nvim_win_get_cursor(win)[1]
+    run_fn(row_actions[r])
+  end, { buffer = buf, silent = true, nowait = true })
+
+  vim.keymap.set("n", "<LeftMouse>", function()
+    local pos = vim.fn.getmousepos()
+    if pos and pos.winid == win and pos.line and row_actions[pos.line] then
+      local line_nr = pos.line
+      vim.schedule(function()
+        run_fn(row_actions[line_nr])
+      end)
+      return ""
+    end
+    return "<LeftMouse>"
+  end, { buffer = buf, expr = true, silent = true, nowait = true })
+
+  local close_opts = restore_on_esc and { restore_mode = true } or nil
+  vim.keymap.set("n", "<Esc>", function() M.close(close_opts) end, { buffer = buf, silent = true, nowait = true })
+  vim.keymap.set("n", "q", function() M.close(close_opts) end, { buffer = buf, silent = true, nowait = true })
+
+  vim.api.nvim_create_autocmd("BufLeave", {
+    buffer = buf,
+    once = true,
+    callback = function()
+      if current_win == win then
+        M.close()
+      end
+    end,
+  })
+
+  return win, buf
+end
+
 local function format_space_counts(space_id)
   local c = sidebar.space_counts(space_id)
   local parts = {}
   if c.needs_you > 0 then table.insert(parts, string.format("%d needs you", c.needs_you)) end
   if c.working > 0 then table.insert(parts, string.format("%d working", c.working)) end
   if c.done > 0 then table.insert(parts, string.format("%d done", c.done)) end
+  if c.initial > 0 then table.insert(parts, string.format("%d initial", c.initial)) end
   if c.unknown > 0 then table.insert(parts, string.format("%d unknown", c.unknown)) end
   return table.concat(parts, " · ")
 end
@@ -112,8 +251,6 @@ function M.open(pre_menu_override)
   bindings["C"] = function() actions.resume_copilot_session() end
   bindings["a"] = function() actions.start_provider("agy") end
   bindings["t"] = function() actions.start_provider("shell") end
-  bindings["x"] = function() actions.stop_current() end
-  bindings["f"] = function() actions.forget_stopped() end
   bindings["R"] = function() actions.rename_space() end
   bindings["D"] = function() actions.set_space_dir() end
   bindings["X"] = function() actions.delete_space() end
@@ -165,12 +302,11 @@ function M.open(pre_menu_override)
       max_w = w
     end
   end
-  local width = math.min(max_w, math.max(40, vim.o.columns - 4))
-  local height = math.min(#lines, math.max(6, vim.o.lines - 4))
+  local width, height = clamp_dims(max_w, #lines)
   local row = math.max(0, math.floor((vim.o.lines - height) / 2))
   local col = math.max(0, math.floor((vim.o.columns - width) / 2))
 
-  local win = vim.api.nvim_open_win(buf, true, {
+  local ok_win, win = pcall(vim.api.nvim_open_win, buf, true, {
     relative = "editor",
     width = width,
     height = height,
@@ -181,12 +317,20 @@ function M.open(pre_menu_override)
     title = " Womni ",
     title_pos = "center",
   })
+  if not ok_win or not win then
+    pcall(vim.api.nvim_buf_delete, buf, { force = true })
+    return nil, nil
+  end
 
   current_win = win
-  current_buf = buf
+  local fired = false
 
   for key, fn in pairs(bindings) do
     vim.keymap.set("n", key, function()
+      if fired or current_win ~= win then
+        return
+      end
+      fired = true
       M.close()
       fn()
     end, { buffer = buf, silent = true, nowait = true })
@@ -199,7 +343,9 @@ function M.open(pre_menu_override)
     buffer = buf,
     once = true,
     callback = function()
-      M.close()
+      if current_win == win then
+        M.close()
+      end
     end,
   })
 
@@ -251,6 +397,9 @@ function M.open_context(item, opts)
         actions.select_space(sp.id)
         actions.start_provider("copilot")
       end },
+      { key = "C", label = "Resume Copilot...", fn = function()
+        actions.resume_copilot_session(sp.id)
+      end },
       { key = "a", label = "Start agy", fn = function()
         actions.select_space(sp.id)
         actions.start_provider("agy")
@@ -260,7 +409,7 @@ function M.open_context(item, opts)
         actions.start_provider("shell")
       end },
     }
-    if git.is_git_repo(sp.dir) then
+    if git.is_git_repo_fast(sp.dir) then
       table.insert(entries, { sep = true })
       table.insert(entries, { key = "w", label = "New worktree...", fn = function() actions.new_worktree(sp.id) end })
       table.insert(entries, { key = "W", label = "Open worktree...", fn = function() actions.open_worktree(sp.id) end })
@@ -311,130 +460,77 @@ function M.open_context(item, opts)
       table.insert(entries, { key = "L", label = "Scrollback", fn = function() actions.scrollback(sess.id) end })
       table.insert(entries, { key = "x", label = "Stop session", fn = function() actions.stop_current(sess.id) end })
     end
+    table.insert(entries, { sep = true })
+    table.insert(entries, { key = "m", label = "Main menu", fn = function() M.open() end })
   else
-    return nil, nil
-  end
-
-  local lines = {}
-  local row_actions = {}
-  local bindings = {}
-  local max_w = 28
-  local first_action_row = 1
-  local meta_end = 0
-  if #meta_lines > 0 then
-    for _, ml in ipairs(meta_lines) do
-      table.insert(lines, ml)
-      local w = vim.fn.strdisplaywidth(ml) + 2
-      if w > max_w then
-        max_w = w
-      end
+    title = " Sidebar "
+    if item.kind == "status_group" and item.group then
+      local collapsed = store.state.collapsed_groups[item.group] == true
+      table.insert(entries, {
+        key = "z",
+        label = collapsed and "Expand group" or "Collapse group",
+        fn = function()
+          store.state.collapsed_groups[item.group] = not collapsed
+          store.save()
+          sidebar.render()
+        end,
+      })
+      table.insert(entries, { sep = true })
+    elseif item.kind == "agents_section" then
+      local collapsed = store.state.agents_section_collapsed == true
+      table.insert(entries, {
+        key = "z",
+        label = collapsed and "Expand Agents section" or "Collapse Agents section",
+        fn = function()
+          store.state.agents_section_collapsed = not collapsed
+          store.save()
+          sidebar.render()
+        end,
+      })
+      table.insert(entries, { sep = true })
+    elseif item.kind == "unmatched_group" then
+      local collapsed = store.state.unmatched_collapsed == true
+      table.insert(entries, {
+        key = "z",
+        label = collapsed and "Expand unmatched" or "Collapse unmatched",
+        fn = function()
+          store.state.unmatched_collapsed = not collapsed
+          store.save()
+          sidebar.render()
+        end,
+      })
+      table.insert(entries, { sep = true })
     end
-    meta_end = #lines
-    table.insert(lines, "")
-    first_action_row = #lines + 1
-  end
-  for _, e in ipairs(entries) do
-    if e.sep then
-      table.insert(lines, "")
-    else
-      local line = string.format(" [%s] %s", e.key, e.label)
-      table.insert(lines, line)
-      row_actions[#lines] = e.fn
-      bindings[e.key] = e.fn
-      local w = vim.fn.strdisplaywidth(line) + 2
-      if w > max_w then
-        max_w = w
-      end
-    end
-  end
-
-  local buf = vim.api.nvim_create_buf(false, true)
-  vim.bo[buf].buftype = "nofile"
-  vim.bo[buf].bufhidden = "wipe"
-  vim.bo[buf].swapfile = false
-  vim.bo[buf].filetype = "womni_menu"
-  vim.api.nvim_buf_set_lines(buf, 0, -1, false, lines)
-  vim.bo[buf].modifiable = false
-
-  vim.api.nvim_buf_clear_namespace(buf, ctx_ns, 0, -1)
-  for i = 0, meta_end - 1 do
-    pcall(vim.api.nvim_buf_add_highlight, buf, ctx_ns, "WomniDim", i, 0, -1)
+    table.insert(entries, {
+      key = "v",
+      label = (store.state.sidebar_view == "spaces") and "Switch to Agents view" or "Switch to Spaces view",
+      fn = function() actions.toggle_view() end,
+    })
+    table.insert(entries, { key = "N", label = "New space", fn = function() actions.new_space() end })
+    table.insert(entries, {
+      key = "a",
+      label = "New session...",
+      fn = function()
+        M.open_new_session(nil, { include_new_space = true, screenrow = opts.screenrow, screencol = opts.screencol })
+      end,
+    })
+    table.insert(entries, { key = "r", label = "Review sessions", fn = function() actions.open_review() end })
+    table.insert(entries, { sep = true })
+    table.insert(entries, { key = "m", label = "Main menu", fn = function() M.open() end })
   end
 
-  local width = math.min(max_w, math.max(24, vim.o.columns - 4))
-  local height = math.min(#lines, math.max(2, vim.o.lines - 4))
-  local anchor_row = (opts.screenrow and opts.screenrow > 0) and opts.screenrow or math.floor((vim.o.lines - height) / 2)
-  local anchor_col = (opts.screencol and opts.screencol > 0) and opts.screencol or math.floor((vim.o.columns - width) / 2)
-  local row = math.max(0, math.min(anchor_row, math.max(0, vim.o.lines - height - 2)))
-  local col = math.max(0, math.min(anchor_col, math.max(0, vim.o.columns - width - 2)))
-
-  local win = vim.api.nvim_open_win(buf, true, {
-    relative = "editor",
-    width = width,
-    height = height,
-    row = row,
-    col = col,
-    style = "minimal",
-    border = "rounded",
+  return open_action_menu({
     title = title,
-    title_pos = "left",
+    meta_lines = meta_lines,
+    entries = entries,
+    opts = opts,
+    min_w = 24,
   })
-  vim.wo[win].cursorline = true
-  pcall(vim.api.nvim_win_set_cursor, win, { first_action_row, 0 })
-
-  current_win = win
-  current_buf = buf
-
-  local function run_fn(fn)
-    if not fn then
-      return
-    end
-    M.close()
-    fn()
-  end
-
-  for key, fn in pairs(bindings) do
-    vim.keymap.set("n", key, function()
-      run_fn(fn)
-    end, { buffer = buf, silent = true, nowait = true })
-  end
-
-  vim.keymap.set("n", "<CR>", function()
-    if not current_win or not vim.api.nvim_win_is_valid(current_win) then
-      return
-    end
-    local r = vim.api.nvim_win_get_cursor(current_win)[1]
-    run_fn(row_actions[r])
-  end, { buffer = buf, silent = true, nowait = true })
-
-  vim.keymap.set("n", "<LeftMouse>", function()
-    local pos = vim.fn.getmousepos()
-    if pos and pos.winid == win and pos.line and row_actions[pos.line] then
-      vim.schedule(function()
-        run_fn(row_actions[pos.line])
-      end)
-      return ""
-    end
-    return "<LeftMouse>"
-  end, { buffer = buf, expr = true, silent = true, nowait = true })
-
-  vim.keymap.set("n", "<Esc>", function() M.close() end, { buffer = buf, silent = true, nowait = true })
-  vim.keymap.set("n", "q", function() M.close() end, { buffer = buf, silent = true, nowait = true })
-
-  vim.api.nvim_create_autocmd("BufLeave", {
-    buffer = buf,
-    once = true,
-    callback = function()
-      M.close()
-    end,
-  })
-
-  return win, buf
 end
 
 function M.open_new_session(space_id, opts)
   opts = opts or {}
-  local sp = (space_id and store.get_space(space_id)) or store.get_active_space()
+  local sp = (space_id ~= nil) and store.get_space(space_id) or store.get_active_space()
   M.close()
 
   local function start_in_space(provider)
@@ -457,108 +553,17 @@ function M.open_new_session(space_id, opts)
     table.insert(entries, { key = "N", label = "New space", fn = function() actions.new_space() end })
   end
 
-  local lines = {}
-  local row_actions = {}
-  local bindings = {}
-  local max_w = math.max(24, vim.fn.strdisplaywidth(title) + 2)
-  local first_action_row = 1
-  for _, e in ipairs(entries) do
-    if e.sep then
-      table.insert(lines, "")
-    else
-      local line = string.format(" [%s] %s", e.key, e.label)
-      table.insert(lines, line)
-      row_actions[#lines] = e.fn
-      bindings[e.key] = e.fn
-      local w = vim.fn.strdisplaywidth(line) + 2
-      if w > max_w then
-        max_w = w
-      end
-    end
-  end
-
-  local buf = vim.api.nvim_create_buf(false, true)
-  vim.bo[buf].buftype = "nofile"
-  vim.bo[buf].bufhidden = "wipe"
-  vim.bo[buf].swapfile = false
-  vim.bo[buf].filetype = "womni_menu"
-  vim.api.nvim_buf_set_lines(buf, 0, -1, false, lines)
-  vim.bo[buf].modifiable = false
-
-  local width = math.min(max_w, math.max(24, vim.o.columns - 4))
-  local height = math.min(#lines, math.max(2, vim.o.lines - 4))
-  local anchor_row = (opts.screenrow and opts.screenrow > 0) and opts.screenrow or math.floor((vim.o.lines - height) / 2)
-  local anchor_col = (opts.screencol and opts.screencol > 0) and opts.screencol or math.floor((vim.o.columns - width) / 2)
-  local row = math.max(0, math.min(anchor_row, math.max(0, vim.o.lines - height - 2)))
-  local col = math.max(0, math.min(anchor_col, math.max(0, vim.o.columns - width - 2)))
-
-  local win = vim.api.nvim_open_win(buf, true, {
-    relative = "editor",
-    width = width,
-    height = height,
-    row = row,
-    col = col,
-    style = "minimal",
-    border = "rounded",
+  return open_action_menu({
     title = title,
-    title_pos = "left",
+    entries = entries,
+    opts = opts,
+    min_w = 24,
   })
-  vim.wo[win].cursorline = true
-  pcall(vim.api.nvim_win_set_cursor, win, { first_action_row, 0 })
-
-  current_win = win
-  current_buf = buf
-
-  local function run_fn(fn)
-    if not fn then
-      return
-    end
-    M.close()
-    fn()
-  end
-
-  for key, fn in pairs(bindings) do
-    vim.keymap.set("n", key, function()
-      run_fn(fn)
-    end, { buffer = buf, silent = true, nowait = true })
-  end
-
-  vim.keymap.set("n", "<CR>", function()
-    if not current_win or not vim.api.nvim_win_is_valid(current_win) then
-      return
-    end
-    local r = vim.api.nvim_win_get_cursor(current_win)[1]
-    run_fn(row_actions[r])
-  end, { buffer = buf, silent = true, nowait = true })
-
-  vim.keymap.set("n", "<LeftMouse>", function()
-    local pos = vim.fn.getmousepos()
-    if pos and pos.winid == win and pos.line and row_actions[pos.line] then
-      vim.schedule(function()
-        run_fn(row_actions[pos.line])
-      end)
-      return ""
-    end
-    return "<LeftMouse>"
-  end, { buffer = buf, expr = true, silent = true, nowait = true })
-
-  vim.keymap.set("n", "<Esc>", function() M.close() end, { buffer = buf, silent = true, nowait = true })
-  vim.keymap.set("n", "q", function() M.close() end, { buffer = buf, silent = true, nowait = true })
-
-  vim.api.nvim_create_autocmd("BufLeave", {
-    buffer = buf,
-    once = true,
-    callback = function()
-      M.close()
-    end,
-  })
-
-  return win, buf
 end
 
 function M.open_split_picker(space_id, opts)
   opts = opts or {}
-  local sp = (space_id and store.get_space(space_id)) or store.get_active_space()
+  local sp = (space_id ~= nil) and store.get_space(space_id) or store.get_active_space()
   local split_cmd = opts.split_cmd or "rightbelow vsplit"
   local target_win = opts.target_win
   local saved_pre = opts.pre_menu
@@ -627,103 +632,13 @@ function M.open_split_picker(space_id, opts)
   table.insert(entries, { key = "a", label = "New agy", fn = function() start_split("agy") end })
   table.insert(entries, { key = "t", label = "New Shell", fn = function() start_split("shell") end })
 
-  local lines = {}
-  local row_actions = {}
-  local bindings = {}
-  local max_w = math.max(26, vim.fn.strdisplaywidth(title) + 2)
-  local first_action_row = 1
-  for _, e in ipairs(entries) do
-    if e.sep then
-      table.insert(lines, "")
-    else
-      local line = string.format(" [%s] %s", e.key, e.label)
-      table.insert(lines, line)
-      row_actions[#lines] = e.fn
-      bindings[e.key] = e.fn
-      local w = vim.fn.strdisplaywidth(line) + 2
-      if w > max_w then
-        max_w = w
-      end
-    end
-  end
-
-  local buf = vim.api.nvim_create_buf(false, true)
-  vim.bo[buf].buftype = "nofile"
-  vim.bo[buf].bufhidden = "wipe"
-  vim.bo[buf].swapfile = false
-  vim.bo[buf].filetype = "womni_menu"
-  vim.api.nvim_buf_set_lines(buf, 0, -1, false, lines)
-  vim.bo[buf].modifiable = false
-
-  local width = math.min(max_w, math.max(26, vim.o.columns - 4))
-  local height = math.min(#lines, math.max(2, vim.o.lines - 4))
-  local anchor_row = (opts.screenrow and opts.screenrow > 0) and opts.screenrow or math.floor((vim.o.lines - height) / 2)
-  local anchor_col = (opts.screencol and opts.screencol > 0) and opts.screencol or math.floor((vim.o.columns - width) / 2)
-  local row = math.max(0, math.min(anchor_row, math.max(0, vim.o.lines - height - 2)))
-  local col = math.max(0, math.min(anchor_col, math.max(0, vim.o.columns - width - 2)))
-
-  local win = vim.api.nvim_open_win(buf, true, {
-    relative = "editor",
-    width = width,
-    height = height,
-    row = row,
-    col = col,
-    style = "minimal",
-    border = "rounded",
+  return open_action_menu({
     title = title,
-    title_pos = "left",
+    entries = entries,
+    opts = opts,
+    min_w = 26,
+    restore_on_esc = true,
   })
-  vim.wo[win].cursorline = true
-  pcall(vim.api.nvim_win_set_cursor, win, { first_action_row, 0 })
-
-  current_win = win
-  current_buf = buf
-
-  local function run_fn(fn)
-    if not fn then
-      return
-    end
-    M.close()
-    fn()
-  end
-
-  for key, fn in pairs(bindings) do
-    vim.keymap.set("n", key, function()
-      run_fn(fn)
-    end, { buffer = buf, silent = true, nowait = true })
-  end
-
-  vim.keymap.set("n", "<CR>", function()
-    if not current_win or not vim.api.nvim_win_is_valid(current_win) then
-      return
-    end
-    local r = vim.api.nvim_win_get_cursor(current_win)[1]
-    run_fn(row_actions[r])
-  end, { buffer = buf, silent = true, nowait = true })
-
-  vim.keymap.set("n", "<LeftMouse>", function()
-    local pos = vim.fn.getmousepos()
-    if pos and pos.winid == win and pos.line and row_actions[pos.line] then
-      vim.schedule(function()
-        run_fn(row_actions[pos.line])
-      end)
-      return ""
-    end
-    return "<LeftMouse>"
-  end, { buffer = buf, expr = true, silent = true, nowait = true })
-
-  vim.keymap.set("n", "<Esc>", function() M.close({ restore_mode = true }) end, { buffer = buf, silent = true, nowait = true })
-  vim.keymap.set("n", "q", function() M.close({ restore_mode = true }) end, { buffer = buf, silent = true, nowait = true })
-
-  vim.api.nvim_create_autocmd("BufLeave", {
-    buffer = buf,
-    once = true,
-    callback = function()
-      M.close()
-    end,
-  })
-
-  return win, buf
 end
 
 function M.open_pane_context(win, opts)
@@ -796,121 +711,14 @@ function M.open_pane_context(win, opts)
     table.insert(entries, { key = "f", label = "Forget stopped", fn = function() actions.forget_stopped(sess.id) end })
   end
 
-  local lines = {}
-  local row_actions = {}
-  local bindings = {}
-  local max_w = math.max(28, vim.fn.strdisplaywidth(title) + 2)
-  local first_action_row = 1
-  local meta_end = 0
-  if #meta_lines > 0 then
-    for _, ml in ipairs(meta_lines) do
-      table.insert(lines, ml)
-      local w = vim.fn.strdisplaywidth(ml) + 2
-      if w > max_w then
-        max_w = w
-      end
-    end
-    meta_end = #lines
-    table.insert(lines, "")
-    first_action_row = #lines + 1
-  end
-  for _, e in ipairs(entries) do
-    if e.sep then
-      table.insert(lines, "")
-    else
-      local line = string.format(" [%s] %s", e.key, e.label)
-      table.insert(lines, line)
-      row_actions[#lines] = e.fn
-      bindings[e.key] = e.fn
-      local w = vim.fn.strdisplaywidth(line) + 2
-      if w > max_w then
-        max_w = w
-      end
-    end
-  end
-
-  local menu_buf = vim.api.nvim_create_buf(false, true)
-  vim.bo[menu_buf].buftype = "nofile"
-  vim.bo[menu_buf].bufhidden = "wipe"
-  vim.bo[menu_buf].swapfile = false
-  vim.bo[menu_buf].filetype = "womni_menu"
-  vim.api.nvim_buf_set_lines(menu_buf, 0, -1, false, lines)
-  vim.bo[menu_buf].modifiable = false
-
-  vim.api.nvim_buf_clear_namespace(menu_buf, ctx_ns, 0, -1)
-  for i = 0, meta_end - 1 do
-    pcall(vim.api.nvim_buf_add_highlight, menu_buf, ctx_ns, "WomniDim", i, 0, -1)
-  end
-
-  local width = math.min(max_w, math.max(24, vim.o.columns - 4))
-  local height = math.min(#lines, math.max(2, vim.o.lines - 4))
-  local anchor_row = (opts.screenrow and opts.screenrow > 0) and opts.screenrow or math.floor((vim.o.lines - height) / 2)
-  local anchor_col = (opts.screencol and opts.screencol > 0) and opts.screencol or math.floor((vim.o.columns - width) / 2)
-  local row = math.max(0, math.min(anchor_row, math.max(0, vim.o.lines - height - 2)))
-  local col = math.max(0, math.min(anchor_col, math.max(0, vim.o.columns - width - 2)))
-
-  local menu_win = vim.api.nvim_open_win(menu_buf, true, {
-    relative = "editor",
-    width = width,
-    height = height,
-    row = row,
-    col = col,
-    style = "minimal",
-    border = "rounded",
+  return open_action_menu({
     title = title,
-    title_pos = "left",
+    meta_lines = meta_lines,
+    entries = entries,
+    opts = opts,
+    min_w = 28,
+    restore_on_esc = true,
   })
-  vim.wo[menu_win].cursorline = true
-  pcall(vim.api.nvim_win_set_cursor, menu_win, { first_action_row, 0 })
-
-  current_win = menu_win
-  current_buf = menu_buf
-
-  local function run_fn(fn)
-    if not fn then
-      return
-    end
-    M.close()
-    fn()
-  end
-
-  for key, fn in pairs(bindings) do
-    vim.keymap.set("n", key, function()
-      run_fn(fn)
-    end, { buffer = menu_buf, silent = true, nowait = true })
-  end
-
-  vim.keymap.set("n", "<CR>", function()
-    if not current_win or not vim.api.nvim_win_is_valid(current_win) then
-      return
-    end
-    local r = vim.api.nvim_win_get_cursor(current_win)[1]
-    run_fn(row_actions[r])
-  end, { buffer = menu_buf, silent = true, nowait = true })
-
-  vim.keymap.set("n", "<LeftMouse>", function()
-    local pos = vim.fn.getmousepos()
-    if pos and pos.winid == menu_win and pos.line and row_actions[pos.line] then
-      vim.schedule(function()
-        run_fn(row_actions[pos.line])
-      end)
-      return ""
-    end
-    return "<LeftMouse>"
-  end, { buffer = menu_buf, expr = true, silent = true, nowait = true })
-
-  vim.keymap.set("n", "<Esc>", function() M.close({ restore_mode = true }) end, { buffer = menu_buf, silent = true, nowait = true })
-  vim.keymap.set("n", "q", function() M.close({ restore_mode = true }) end, { buffer = menu_buf, silent = true, nowait = true })
-
-  vim.api.nvim_create_autocmd("BufLeave", {
-    buffer = menu_buf,
-    once = true,
-    callback = function()
-      M.close()
-    end,
-  })
-
-  return menu_win, menu_buf
 end
 
 return M

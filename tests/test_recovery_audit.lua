@@ -242,6 +242,7 @@ H.test("unmatched agent & shell pinned in sidebar, collapse keeps count, Escape 
 
   local res = review.audit()
   H.assert_eq(res.unmatched_count, 2, "both orphan agent and shell detected")
+  store.state.sidebar_view = "agents"
   sidebar.open()
   local buf = sidebar.get_bufnr()
   local txt = table.concat(vim.api.nvim_buf_get_lines(buf, 0, -1, false), "\n")
@@ -252,7 +253,15 @@ H.test("unmatched agent & shell pinned in sidebar, collapse keeps count, Escape 
   -- Collapse Unmatched; warning count stays in header extmark
   store.state.unmatched_collapsed = true
   sidebar.render()
-  local ems = vim.api.nvim_buf_get_extmarks(buf, vim.api.nvim_create_namespace("womni_sidebar"), { 0, 0 }, { 0, -1 }, { details = true })
+  local hdr_row = nil
+  for idx, m in ipairs(sidebar.row_meta_snapshot()) do
+    if m.kind == "header" then
+      hdr_row = idx - 1
+      break
+    end
+  end
+  H.assert_true(hdr_row ~= nil, "agents header row found")
+  local ems = vim.api.nvim_buf_get_extmarks(buf, vim.api.nvim_create_namespace("womni_sidebar"), { hdr_row, 0 }, { hdr_row, -1 }, { details = true })
   local found_warn = false
   for _, em in ipairs(ems) do
     if em[4] and em[4].virt_text and em[4].virt_text[1] and em[4].virt_text[1][1]:find("2 unmatched", 1, true) then
@@ -594,6 +603,56 @@ H.test("pre-watcher SessionStart replayed on launch, offline Copilot gap replaye
   H.assert_true(b_att2 ~= nil, "attach_session succeeds after external client detaches")
   H.assert_false(s_cop.attached_elsewhere, "stale attached_elsewhere cleared")
   H.assert_true(terminal.stop_session(s_cop), "stop_session succeeds after external client detaches")
+end)
+
+H.test("wave 2 recovery & actions: explicit deleted space_id never deletes active, reap guards session/space change, cancelled reap skips reconnect", function()
+  local actions = require("womni.actions")
+  local env_w2 = H.new_temp_env()
+  local ctx_w2 = H.setup_fresh_womni(env_w2)
+  local sp_active = spaces.create_space("active-safe", env_w2.space_a)
+  spaces.switch_space(sp_active.id)
+
+  -- Explicit nonexistent space_id must NOT fall back to active Space
+  H.assert_false(actions.delete_space("nonexistent-sp-id", { force = true }), "delete_space refuses deleted explicit id")
+  H.assert_true(store.get_space(sp_active.id) ~= nil, "active Space preserved")
+
+  -- stop_session replaces dead buffer with resume placeholder instead of jumping away
+  local s_stop = terminal.start_session({ space = sp_active, provider = "copilot" })
+  local stop_win = spaces.find_win_with_buf(sp_active.tabpage, s_stop.bufnr)
+  s_stop.pending_requests = { old_req = 123 }
+  H.assert_true(terminal.stop_session(s_stop), "stop_session succeeded")
+  H.assert_eq(s_stop.pending_requests, nil, "pending_requests cleared on stop")
+  H.assert_true(vim.api.nvim_win_is_valid(stop_win) and vim.bo[vim.api.nvim_win_get_buf(stop_win)].filetype == "womni_placeholder", "window shows resume placeholder after stop")
+
+  -- reap_targets skips session whose session_id changed while run_id stayed same
+  local s_live = terminal.start_session({ space = sp_active, provider = "codex" })
+  local srv_w2 = ctx_w2.mock_server
+  srv_w2.sessions[s_live.tmux_session].opts["@womni_session_id"] = "claimed_by_other"
+  review.set_confirm_fn(function() return true end)
+  local rres = review.reap_targets({ {
+    name = s_live.tmux_session,
+    run_id = s_live.run_id,
+    session_id = s_live.id,
+    space_id = sp_active.id,
+    provider = "codex",
+    cwd = env_w2.space_a,
+    action = "reap",
+  } })
+  H.assert_eq(#rres.reaped, 0, "reap skipped claimed session")
+  H.assert_true(srv_w2.sessions[s_live.tmux_session] ~= nil, "claimed tmux session kept alive")
+
+  -- Cancelling reap in apply_actions must NOT execute reconnects
+  local s_rec = terminal.start_session({ space = sp_active, provider = "shell" })
+  s_rec.bufnr = nil
+  s_rec.job_id = nil
+  review.set_confirm_fn(function() return false end)
+  local ares = review.apply_actions({
+    { kind = "matched", name = s_live.tmux_session, run_id = s_live.run_id, session_id = s_live.id, space_id = sp_active.id, provider = "codex", cwd = env_w2.space_a, action = "reap" },
+    { kind = "matched", name = s_rec.tmux_session, run_id = s_rec.run_id, session_id = s_rec.id, space_id = sp_active.id, provider = "shell", cwd = env_w2.space_a, action = "reconnect" },
+  })
+  H.assert_true(ares.cancelled == true, "apply_actions reports cancelled")
+  H.assert_eq(#ares.reconnected, 0, "cancelled reap skipped reconnects")
+  review.set_confirm_fn(nil)
 end)
 
 H.summary("test_recovery_audit")

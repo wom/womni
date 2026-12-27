@@ -48,13 +48,19 @@ function M.replay_run(run_id, handler_or_opts)
   if not run_id or run_id == "" then
     return 0
   end
-  local handler, skip_save
+  local handler, skip_save, silent, dry_run, stopping
   if type(handler_or_opts) == "table" then
     handler = handler_or_opts.handler
     skip_save = handler_or_opts.skip_save == true
+    silent = handler_or_opts.silent == true
+    dry_run = handler_or_opts.dry_run == true
+    stopping = handler_or_opts.stopping == true
   else
     handler = handler_or_opts
     skip_save = false
+    silent = false
+    dry_run = false
+    stopping = false
   end
   local sess = store.get_session_by_run_id(run_id)
   if not sess then
@@ -77,30 +83,42 @@ function M.replay_run(run_id, handler_or_opts)
     return 0
   end
 
-  local fn = handler or event_handler
-  local applied = 0
+  local batch = {}
   for _, line in ipairs(vim.split(chunk, "\n", { plain = true })) do
     if line ~= "" then
       local ok, ev = pcall(vim.json.decode, line)
-      if ok and type(ev) == "table" then
-        -- Discard events from superseded or mismatched runs
-        if ev.run_id == sess.run_id then
-          local eid = ev.event_id
-          local dup = eid and sess.seen_event_ids[eid]
-          if not dup then
-            if eid then
-              sess.seen_event_ids[eid] = true
-            end
-            if fn then
-              local ok_h = pcall(fn, sess, ev)
-              if ok_h then
-                applied = applied + 1
-              end
-            end
+      if ok and type(ev) == "table" and ev.run_id == sess.run_id then
+        local eid = ev.event_id
+        local dup = eid and sess.seen_event_ids[eid]
+        if not dup then
+          if eid then
+            sess.seen_event_ids[eid] = true
           end
+          table.insert(batch, ev)
         end
       end
     end
+  end
+
+  local fn = handler or event_handler
+  local applied = 0
+  local initial_status = sess.status
+  local coalesce = (not silent) and (#batch > 1)
+  local ev_opts = {
+    silent = silent or coalesce,
+    dry_run = dry_run,
+    stopping = stopping,
+  }
+  for _, ev in ipairs(batch) do
+    if fn then
+      local ok_h = pcall(fn, sess, ev, ev_opts)
+      if ok_h then
+        applied = applied + 1
+      end
+    end
+  end
+  if coalesce and applied > 0 and sess.status ~= initial_status and (sess.status == "needs_you" or sess.status == "done") then
+    require("womni.status").emit_transition(sess, initial_status, sess.status, { ts = sess.updated_at })
   end
   if not skip_save and (applied > 0 or new_offset ~= prev_offset) then
     store.save()
@@ -145,22 +163,28 @@ function M.start()
   end
   watched_dir = dir
   watcher = handle
-  local ok = pcall(handle.start, handle, dir, {}, function(err, filename)
+  local ok, started = pcall(handle.start, handle, dir, {}, function(err, filename)
     if err then
       return
     end
     if type(filename) == "string" and filename:sub(-6) == ".jsonl" then
       local run_id = filename:sub(1, -7)
       vim.schedule(function()
+        if watcher ~= handle then
+          return
+        end
         M.replay_run(run_id)
       end)
     else
       vim.schedule(function()
+        if watcher ~= handle then
+          return
+        end
         M.replay_all()
       end)
     end
   end)
-  if not ok then
+  if not ok or not started then
     M.stop()
     return false
   end

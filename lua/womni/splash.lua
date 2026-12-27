@@ -11,6 +11,27 @@ local callbacks = {}
 local popup_win = nil
 local popup_buf = nil
 local welcome_shown = false
+local hooks_cache = nil
+local hooks_cache_at = 0
+local HOOKS_CACHE_TTL_SEC = 5
+
+function M.invalidate_hooks_cache()
+  hooks_cache = nil
+  hooks_cache_at = 0
+end
+
+local function get_outdated_hooks(opts)
+  if opts and opts.outdated ~= nil then
+    return opts.outdated
+  end
+  local now = util.now()
+  if (not (opts and opts.force_hooks)) and hooks_cache ~= nil and (now - hooks_cache_at) < HOOKS_CACHE_TTL_SEC then
+    return hooks_cache
+  end
+  hooks_cache = hooks.outdated_installed()
+  hooks_cache_at = now
+  return hooks_cache
+end
 
 local LOGO = {
   "██╗    ██╗  ██████╗  ███╗   ███╗ ███╗   ██╗ ██╗",
@@ -53,6 +74,7 @@ end
 function M.reset()
   M.close_popup()
   welcome_shown = false
+  M.invalidate_hooks_cache()
 end
 
 function M.is_splash_buf(buf)
@@ -63,30 +85,32 @@ function M.apply_win_opts(win)
   if not win or not vim.api.nvim_win_is_valid(win) then
     return
   end
-  vim.wo[win].number = false
-  vim.wo[win].relativenumber = false
-  vim.wo[win].signcolumn = "no"
-  vim.wo[win].foldcolumn = "0"
-  vim.wo[win].cursorline = false
-  vim.wo[win].list = false
-  vim.wo[win].wrap = false
-  vim.wo[win].spell = false
-  vim.wo[win].winfixwidth = false
+  vim.wo[win][0].number = false
+  vim.wo[win][0].relativenumber = false
+  vim.wo[win][0].signcolumn = "no"
+  vim.wo[win][0].foldcolumn = "0"
+  vim.wo[win][0].statuscolumn = ""
+  vim.wo[win][0].cursorline = false
+  vim.wo[win][0].list = false
+  vim.wo[win][0].wrap = false
+  vim.wo[win][0].spell = false
+  vim.wo[win][0].winfixwidth = false
 end
 
 function M.restore_win_opts(win)
   if not win or not vim.api.nvim_win_is_valid(win) then
     return
   end
-  vim.wo[win].number = vim.go.number
-  vim.wo[win].relativenumber = vim.go.relativenumber
-  vim.wo[win].signcolumn = vim.go.signcolumn
-  vim.wo[win].foldcolumn = vim.go.foldcolumn
-  vim.wo[win].wrap = vim.go.wrap
-  vim.wo[win].cursorline = vim.go.cursorline
-  vim.wo[win].spell = vim.go.spell
-  vim.wo[win].list = vim.go.list
-  vim.wo[win].winfixwidth = false
+  vim.wo[win][0].number = vim.go.number
+  vim.wo[win][0].relativenumber = vim.go.relativenumber
+  vim.wo[win][0].signcolumn = vim.go.signcolumn
+  vim.wo[win][0].foldcolumn = vim.go.foldcolumn
+  vim.wo[win][0].statuscolumn = vim.go.statuscolumn
+  vim.wo[win][0].wrap = vim.go.wrap
+  vim.wo[win][0].cursorline = vim.go.cursorline
+  vim.wo[win][0].spell = vim.go.spell
+  vim.wo[win][0].list = vim.go.list
+  vim.wo[win][0].winfixwidth = false
 end
 
 local function setup_keymaps(buf)
@@ -142,11 +166,9 @@ function M.create_buf()
     buffer = buf,
     callback = function()
       local win = vim.api.nvim_get_current_win()
-      vim.schedule(function()
-        if vim.api.nvim_win_is_valid(win) and not M.is_splash_buf(vim.api.nvim_win_get_buf(win)) then
-          M.restore_win_opts(win)
-        end
-      end)
+      if vim.api.nvim_win_is_valid(win) and vim.api.nvim_win_get_buf(win) == buf then
+        M.restore_win_opts(win)
+      end
     end,
   })
 
@@ -154,7 +176,7 @@ function M.create_buf()
 end
 
 local function build_status_line(sp)
-  local counts = { needs_you = 0, working = 0, done = 0, idle = 0, unknown = 0 }
+  local counts = { needs_you = 0, working = 0, done = 0, idle = 0, initial = 0, unknown = 0 }
   local sessions = sp and store.sessions_in_space(sp.id) or store.all_sessions()
   local agent_total = 0
   for _, sess in ipairs(sessions) do
@@ -178,6 +200,9 @@ local function build_status_line(sp)
   end
   if counts.idle > 0 then
     table.insert(parts, string.format("%d idle", counts.idle))
+  end
+  if counts.initial > 0 then
+    table.insert(parts, string.format("%d initial", counts.initial))
   end
   if counts.unknown > 0 then
     table.insert(parts, string.format("%d unknown", counts.unknown))
@@ -281,7 +306,7 @@ local function build_blocks(sp, opts)
     })
   end
 
-  local outdated = hooks.outdated_installed()
+  local outdated = get_outdated_hooks(opts)
   if #outdated > 0 then
     local icons = config.get().icons
     table.insert(blocks, {
@@ -327,7 +352,7 @@ local function apply_block_highlights(buf, blocks, out_lines, top_pad)
   end
 end
 
-function M.render(buf, win)
+function M.render(buf, win, opts)
   if not M.is_splash_buf(buf) then
     return
   end
@@ -340,7 +365,7 @@ function M.render(buf, win)
   end
   sp = sp or store.get_active_space()
 
-  local blocks = build_blocks(sp)
+  local blocks = build_blocks(sp, opts)
   local top_pad = math.max(0, math.floor((height - #blocks) / 2))
   local out_lines = {}
   for _ = 1, top_pad do
@@ -371,7 +396,7 @@ function M.open_popup(opts)
   M.close_popup()
 
   local sp = store.get_active_space()
-  local blocks = build_blocks(sp, { is_popup = true })
+  local blocks = build_blocks(sp, { is_popup = true, force_hooks = true })
   local max_w = 0
   for _, blk in ipairs(blocks) do
     local dw = vim.fn.strdisplaywidth(blk.text)
@@ -380,7 +405,9 @@ function M.open_popup(opts)
     end
   end
 
-  local width = math.min(max_w + 6, math.max(52, vim.o.columns - 4))
+  local max_vw = math.max(1, vim.o.columns - 2)
+  local max_vh = math.max(1, vim.o.lines - 3)
+  local width = math.min(max_w + 6, max_vw)
   local top_pad = 1
   local out_lines = { "" }
   for _, blk in ipairs(blocks) do
@@ -394,7 +421,7 @@ function M.open_popup(opts)
   end
   table.insert(out_lines, "")
 
-  local height = math.min(#out_lines, math.max(10, vim.o.lines - 4))
+  local height = math.min(#out_lines, max_vh)
   local row = math.max(0, math.floor((vim.o.lines - height) / 2) - 1)
   local col = math.max(0, math.floor((vim.o.columns - width) / 2))
 
@@ -409,7 +436,7 @@ function M.open_popup(opts)
 
   apply_block_highlights(buf, blocks, out_lines, top_pad)
 
-  local win = vim.api.nvim_open_win(buf, true, {
+  local ok_win, win = pcall(vim.api.nvim_open_win, buf, true, {
     relative = "editor",
     width = width,
     height = height,
@@ -419,6 +446,10 @@ function M.open_popup(opts)
     border = "rounded",
     zindex = 60,
   })
+  if not ok_win or not win then
+    pcall(vim.api.nvim_buf_delete, buf, { force = true })
+    return nil, nil
+  end
   M.apply_win_opts(win)
 
   popup_win = win
@@ -478,11 +509,19 @@ function M.open_popup(opts)
 end
 
 function M.render_all()
-  for _, win in ipairs(vim.api.nvim_list_wins()) do
+  local cur_tab = vim.api.nvim_get_current_tabpage()
+  if not vim.api.nvim_tabpage_is_valid(cur_tab) then
+    return
+  end
+  local outdated = nil
+  for _, win in ipairs(vim.api.nvim_tabpage_list_wins(cur_tab)) do
     if vim.api.nvim_win_is_valid(win) then
       local buf = vim.api.nvim_win_get_buf(win)
       if buf ~= popup_buf and M.is_splash_buf(buf) then
-        M.render(buf, win)
+        if outdated == nil then
+          outdated = get_outdated_hooks()
+        end
+        M.render(buf, win, { outdated = outdated })
       end
     end
   end

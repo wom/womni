@@ -17,9 +17,25 @@ function M.is_zoomed(space)
   return space ~= nil and zoom_state[space.id] ~= nil
 end
 
+local function restore_zoom_bufhidden(saved)
+  if not saved or not saved.bufhidden_restore then
+    return
+  end
+  for bnr, prev_bh in pairs(saved.bufhidden_restore) do
+    if vim.api.nvim_buf_is_valid(bnr) then
+      pcall(function()
+        vim.bo[bnr].bufhidden = prev_bh
+      end)
+    end
+  end
+  saved.bufhidden_restore = nil
+end
+
 function M.clear_zoom(space)
-  if space then
+  if space and zoom_state[space.id] then
+    local saved = zoom_state[space.id]
     zoom_state[space.id] = nil
+    restore_zoom_bufhidden(saved)
   end
 end
 
@@ -154,14 +170,16 @@ local function reset_main_win_opts(win)
   if not win or not vim.api.nvim_win_is_valid(win) then
     return
   end
-  vim.wo[win].number = vim.go.number
-  vim.wo[win].relativenumber = vim.go.relativenumber
-  vim.wo[win].signcolumn = vim.go.signcolumn
-  vim.wo[win].wrap = vim.go.wrap
-  vim.wo[win].cursorline = vim.go.cursorline
-  vim.wo[win].spell = vim.go.spell
-  vim.wo[win].list = vim.go.list
-  vim.wo[win].winfixwidth = false
+  vim.wo[win][0].number = vim.go.number
+  vim.wo[win][0].relativenumber = vim.go.relativenumber
+  vim.wo[win][0].signcolumn = vim.go.signcolumn
+  vim.wo[win][0].foldcolumn = vim.go.foldcolumn
+  vim.wo[win][0].statuscolumn = vim.go.statuscolumn
+  vim.wo[win][0].wrap = vim.go.wrap
+  vim.wo[win][0].cursorline = vim.go.cursorline
+  vim.wo[win][0].spell = vim.go.spell
+  vim.wo[win][0].list = vim.go.list
+  vim.wo[win][0].winfixwidth = false
 end
 
 local function make_empty_scratch()
@@ -228,11 +246,11 @@ local function strip_sidebar_from_layout(node)
         local cw = ch.width or 0
         local chh = ch.height or 0
         if kind == "row" then
-          total_w = total_w + cw + 1
+          total_w = total_w + cw
           total_h = math.max(total_h, chh)
         else
           total_w = math.max(total_w, cw)
-          total_h = total_h + chh + 1
+          total_h = total_h + chh
         end
       end
       return {
@@ -277,7 +295,10 @@ function M.snapshot_all()
   end
 end
 
-local function buf_for_pane_desc(pane)
+local function buf_for_pane_desc(pane, live_buf)
+  if live_buf and vim.api.nvim_buf_is_valid(live_buf) and not splash.is_splash_buf(live_buf) then
+    return live_buf
+  end
   if not pane or pane.kind == "empty" then
     return make_empty_scratch()
   elseif pane.kind == "session" then
@@ -292,6 +313,9 @@ local function buf_for_pane_desc(pane)
   elseif pane.kind == "file" and pane.path and pane.path ~= "" then
     local buf = vim.fn.bufadd(pane.path)
     pcall(vim.fn.bufload, buf)
+    if vim.api.nvim_buf_is_valid(buf) then
+      vim.bo[buf].buflisted = true
+    end
     return buf
   end
   return make_empty_scratch()
@@ -309,12 +333,14 @@ local function matches_desc(pane, target)
   return false
 end
 
-local function apply_layout_node(node, target_win, last_focused, state_out)
+local function apply_layout_node(node, target_win, last_focused, state_out, path_key)
   if not node then
     return true
   end
+  path_key = path_key or "root"
   if node.type == "leaf" then
-    local buf = buf_for_pane_desc(node.pane)
+    local live_buf = state_out.live_bufs and state_out.live_bufs[path_key] or nil
+    local buf = buf_for_pane_desc(node.pane, live_buf)
     if vim.api.nvim_win_is_valid(target_win) then
       vim.api.nvim_win_set_buf(target_win, buf)
       if splash.is_splash_buf(buf) then
@@ -373,14 +399,15 @@ local function apply_layout_node(node, target_win, last_focused, state_out)
       local target_sz = math.max(1, math.floor(total * child[dim_key] / saved_total))
       pcall(set_dim, w, target_sz)
     end
-    if not apply_layout_node(child, w, last_focused, state_out) then
+    if not apply_layout_node(child, w, last_focused, state_out, path_key .. "." .. tostring(i)) then
       complete = false
     end
   end
   return complete
 end
 
-function M.restore_layout(space)
+function M.restore_layout(space, opts)
+  opts = opts or {}
   if not space or not space.tabpage or not vim.api.nvim_tabpage_is_valid(space.tabpage) then
     return
   end
@@ -399,8 +426,8 @@ function M.restore_layout(space)
       pcall(vim.api.nvim_win_close, mains[i], true)
     end
   end
-  local state_out = { focus_win = nil }
-  local complete = apply_layout_node(space.layout, root_win, space.last_focused, state_out)
+  local state_out = { focus_win = nil, live_bufs = opts.live_bufs }
+  local complete = apply_layout_node(space.layout, root_win, space.last_focused, state_out, "root")
   partial_layout[space.id] = (not complete) or nil
   if not complete then
     vim.notify("womni: some panes in " .. space.name .. " need a larger window; full layout preserved", vim.log.levels.WARN)
@@ -461,6 +488,21 @@ local function is_dashboard_ft(ft)
   return ft == "snacks_dashboard" or ft == "alpha" or ft == "dashboard" or ft == "ministarter"
 end
 
+local function is_replaceable_buf(buf)
+  if not buf or not vim.api.nvim_buf_is_valid(buf) then
+    return false
+  end
+  local ft = vim.bo[buf].filetype
+  if ft == "womni_placeholder" or ft == "womni_splash" or is_dashboard_ft(ft) then
+    return true
+  end
+  local name = vim.api.nvim_buf_get_name(buf)
+  local modified = vim.bo[buf].modified
+  local lines = vim.api.nvim_buf_get_lines(buf, 0, 2, false)
+  local empty_content = (#lines == 0) or (#lines == 1 and lines[1] == "")
+  return name == "" and not modified and empty_content and vim.bo[buf].buftype == ""
+end
+
 local function can_reuse_current_empty_tab()
   local cur_tab = vim.api.nvim_get_current_tabpage()
   if store.get_space_by_tabpage(cur_tab) ~= nil then
@@ -507,14 +549,8 @@ function M.ensure_tabpage(space, opts)
   local mains = M.main_windows(tab)
   if not space.layout and #mains == 1 and vim.api.nvim_win_is_valid(mains[1]) then
     local b = vim.api.nvim_win_get_buf(mains[1])
-    if not splash.is_splash_buf(b) and vim.bo[b].filetype ~= "womni_placeholder" then
-      local name = vim.api.nvim_buf_get_name(b)
-      local modified = vim.bo[b].modified
-      local lines = vim.api.nvim_buf_get_lines(b, 0, 2, false)
-      local empty_content = (#lines == 0) or (#lines == 1 and lines[1] == "")
-      if name == "" and not modified and empty_content and vim.bo[b].buftype == "" then
-        splash.show_in_win(mains[1])
-      end
+    if not splash.is_splash_buf(b) and vim.bo[b].filetype ~= "womni_placeholder" and is_replaceable_buf(b) then
+      splash.show_in_win(mains[1])
     end
   end
   if mains[1] and (not space.last_win or not vim.api.nvim_win_is_valid(space.last_win)) then
@@ -602,21 +638,6 @@ function M.find_win_with_buf(tabpage, bufnr)
   return nil
 end
 
-local function is_replaceable_buf(buf)
-  if not buf or not vim.api.nvim_buf_is_valid(buf) then
-    return false
-  end
-  local ft = vim.bo[buf].filetype
-  if ft == "womni_placeholder" or ft == "womni_splash" or is_dashboard_ft(ft) then
-    return true
-  end
-  local name = vim.api.nvim_buf_get_name(buf)
-  local modified = vim.bo[buf].modified
-  local lines = vim.api.nvim_buf_get_lines(buf, 0, 2, false)
-  local empty_content = (#lines == 0) or (#lines == 1 and lines[1] == "")
-  return name == "" and not modified and empty_content and vim.bo[buf].buftype == ""
-end
-
 local function is_womni_pane_buf(buf)
   if not buf or not vim.api.nvim_buf_is_valid(buf) then
     return false
@@ -662,12 +683,35 @@ function M.open_in_main_area(space, bufnr, opts)
 
   local mains = M.main_windows(tab)
   if #mains == 0 then
-    vim.cmd("rightbelow vsplit")
-    local w = vim.api.nvim_get_current_win()
-    vim.api.nvim_win_set_buf(w, bufnr)
-    reset_main_win_opts(w)
-    space.last_win = w
-    return w
+    local sb_win = nil
+    for _, w in ipairs(vim.api.nvim_tabpage_list_wins(tab)) do
+      if M.is_sidebar_win(w) then
+        sb_win = w
+        break
+      end
+    end
+    local opened_win = nil
+    if sb_win and vim.api.nvim_win_is_valid(sb_win) then
+      local ok_o, w = pcall(vim.api.nvim_open_win, bufnr, true, { split = "right", win = sb_win })
+      if ok_o and w then
+        opened_win = w
+        local sb_w = store.state.sidebar_width or config.get().sidebar_width or 36
+        local safe_w = math.min(sb_w, math.max(12, vim.o.columns - 15))
+        pcall(vim.api.nvim_win_set_width, sb_win, safe_w)
+      end
+    end
+    if not opened_win then
+      local ok_sp = pcall(vim.cmd, "rightbelow vsplit")
+      opened_win = vim.api.nvim_get_current_win()
+      if ok_sp and vim.api.nvim_win_is_valid(opened_win) then
+        vim.api.nvim_win_set_buf(opened_win, bufnr)
+      end
+    end
+    if opened_win and vim.api.nvim_win_is_valid(opened_win) then
+      reset_main_win_opts(opened_win)
+      space.last_win = opened_win
+    end
+    return opened_win
   end
 
   local anchor = mains[1]
@@ -728,6 +772,7 @@ function M.open_in_main_area(space, bufnr, opts)
   end
 
   if not want_split then
+    M.clear_zoom(space)
     local was_splash = splash.is_splash_buf(vim.api.nvim_win_get_buf(target_win))
     vim.api.nvim_win_set_buf(target_win, bufnr)
     if was_splash then
@@ -739,13 +784,70 @@ function M.open_in_main_area(space, bufnr, opts)
   end
 
   M.clear_zoom(space)
+  partial_layout[space.id] = nil
   vim.api.nvim_set_current_win(anchor)
-  vim.cmd(opts.split_cmd or "rightbelow vsplit")
+  local ok_sp = pcall(vim.cmd, opts.split_cmd or "rightbelow vsplit")
+  if not ok_sp then
+    local was_splash = splash.is_splash_buf(vim.api.nvim_win_get_buf(anchor))
+    vim.api.nvim_win_set_buf(anchor, bufnr)
+    if was_splash then
+      reset_main_win_opts(anchor)
+    end
+    vim.api.nvim_set_current_win(anchor)
+    space.last_win = anchor
+    return anchor
+  end
   local new_win = vim.api.nvim_get_current_win()
   vim.api.nvim_win_set_buf(new_win, bufnr)
   reset_main_win_opts(new_win)
   space.last_win = new_win
   return new_win
+end
+
+local function collect_live_bufs(raw_node, out_map, path_key)
+  if type(raw_node) ~= "table" then
+    return nil
+  end
+  path_key = path_key or "root"
+  local kind = raw_node[1]
+  if kind == "leaf" then
+    local win = raw_node[2]
+    if not win or not vim.api.nvim_win_is_valid(win) or M.is_sidebar_win(win) or M.is_floating_win(win) then
+      return nil
+    end
+    out_map[path_key] = vim.api.nvim_win_get_buf(win)
+    return true
+  elseif kind == "row" or kind == "col" then
+    local kept_idx = 0
+    local single_buf = nil
+    for _, ch in ipairs(raw_node[2] or {}) do
+      local sub_map = {}
+      local ok_ch = collect_live_bufs(ch, sub_map, path_key .. "." .. tostring(kept_idx + 1))
+      if ok_ch then
+        kept_idx = kept_idx + 1
+        for k, v in pairs(sub_map) do
+          out_map[k] = v
+          single_buf = v
+        end
+      end
+    end
+    if kept_idx == 0 then
+      return nil
+    elseif kept_idx == 1 then
+      local to_del = {}
+      for k in pairs(out_map) do
+        if vim.startswith(k, path_key .. ".") then
+          table.insert(to_del, k)
+        end
+      end
+      for _, k in ipairs(to_del) do
+        out_map[k] = nil
+      end
+      out_map[path_key] = single_buf
+    end
+    return true
+  end
+  return nil
 end
 
 function M.toggle_zoom(space, target_win)
@@ -757,7 +859,8 @@ function M.toggle_zoom(space, target_win)
     zoom_state[space.id] = nil
     space.layout = saved.layout
     space.last_focused = saved.last_focused
-    M.restore_layout(space)
+    M.restore_layout(space, { live_bufs = saved.live_bufs })
+    restore_zoom_bufhidden(saved)
     return true, "unzoomed"
   end
   local mains = M.main_windows(space.tabpage)
@@ -781,9 +884,23 @@ function M.toggle_zoom(space, target_win)
     win = space.last_win
   end
   local snap = M.snapshot_layout(space)
+  local tabnr = vim.api.nvim_tabpage_get_number(space.tabpage)
+  local live_bufs = {}
+  collect_live_bufs(vim.fn.winlayout(tabnr), live_bufs, "root")
+  local bufhidden_restore = {}
+  for _, bnr in pairs(live_bufs) do
+    if bnr and vim.api.nvim_buf_is_valid(bnr) and vim.bo[bnr].bufhidden == "wipe" and not splash.is_splash_buf(bnr) then
+      bufhidden_restore[bnr] = "wipe"
+      pcall(function()
+        vim.bo[bnr].bufhidden = "hide"
+      end)
+    end
+  end
   zoom_state[space.id] = {
     layout = vim.deepcopy(snap),
     last_focused = describe_win(win),
+    live_bufs = live_bufs,
+    bufhidden_restore = bufhidden_restore,
   }
   for _, w in ipairs(mains) do
     if w ~= win and vim.api.nvim_win_is_valid(w) then
@@ -822,6 +939,7 @@ function M.close_pane(space, target_win)
   end
   if space then
     M.clear_zoom(space)
+    partial_layout[space.id] = nil
   end
   mains = M.main_windows(tab)
   if #mains > 1 then
@@ -850,6 +968,9 @@ function M.on_win_enter()
   end
   local sp = store.get_space_by_tabpage(vim.api.nvim_get_current_tabpage())
   if sp then
+    if zoom_state[sp.id] and #M.main_windows(vim.api.nvim_get_current_tabpage()) > 1 then
+      M.clear_zoom(sp)
+    end
     sp.last_win = win
     sp.last_focused = describe_win(win)
   end
@@ -962,7 +1083,8 @@ function M.close_space_tabpage(sp, opts)
   end
   sp.tabpage = nil
   sp.last_win = nil
-  zoom_state[sp.id] = nil
+  M.clear_zoom(sp)
+  partial_layout[sp.id] = nil
 end
 
 return M

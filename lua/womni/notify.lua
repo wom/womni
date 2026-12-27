@@ -8,6 +8,9 @@ local M = {}
 local notify_fn = nil
 local ui_send_fn = nil
 local last_title = nil
+local title_captured = false
+local orig_title = nil
+local orig_titlestring = nil
 
 function M.set_notify_fn(fn)
   notify_fn = fn
@@ -17,8 +20,21 @@ function M.set_ui_send_fn(fn)
   ui_send_fn = fn
 end
 
-function M.reset()
+local function restore_window_title()
+  if title_captured then
+    pcall(function()
+      vim.o.title = orig_title
+      vim.o.titlestring = orig_titlestring
+    end)
+    title_captured = false
+    orig_title = nil
+    orig_titlestring = nil
+  end
   last_title = nil
+end
+
+function M.reset()
+  restore_window_title()
 end
 
 local function default_ui_send(seq)
@@ -83,7 +99,11 @@ function M.on_transition(sess, prev_status, new_status, _opts)
   else
     local sent = false
     if (cfg.when_unfocused or "osc9") == "osc9" then
-      send("\27]9;" .. sanitize_osc(msg) .. "\7")
+      local osc = "\27]9;" .. sanitize_osc(msg) .. "\7"
+      if type(vim.env.TMUX) == "string" and vim.env.TMUX ~= "" then
+        osc = "\27Ptmux;\27" .. osc .. "\27\\"
+      end
+      send(osc)
       sent = true
     end
     if cfg.bell == true then
@@ -97,9 +117,11 @@ end
 
 function M.update_window_title()
   if config.get().window_title == false then
+    restore_window_title()
     return nil
   end
   if #store.state.spaces == 0 then
+    restore_window_title()
     return nil
   end
   local needs_you, done, working = 0, 0, 0
@@ -129,8 +151,13 @@ function M.update_window_title()
   if title ~= last_title then
     last_title = title
     pcall(function()
+      if not title_captured then
+        orig_title = vim.o.title
+        orig_titlestring = vim.o.titlestring
+        title_captured = true
+      end
       vim.o.title = true
-      vim.o.titlestring = title
+      vim.o.titlestring = title:gsub("%%", "%%%%")
     end)
   end
   return title

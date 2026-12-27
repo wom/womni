@@ -132,7 +132,31 @@ function M.new_mock_tmux(util)
       return { code = 0, stdout = "", stderr = "" }
 
     elseif sub == "list-clients" then
-      local target = strip_exact(parse_flag(argv, "-t"))
+      local raw_t = parse_flag(argv, "-t")
+      if not raw_t then
+        local fmt = parse_flag(argv, "-F") or ""
+        local include_session = fmt:find("#{session_name}", 1, true) ~= nil
+        local out = {}
+        for _, s in pairs(server.sessions) do
+          if type(s.clients) == "table" and #s.clients > 0 then
+            for _, c in ipairs(s.clients) do
+              if include_session then
+                table.insert(out, s.name .. "\t" .. tostring(c.pid) .. "\t" .. tostring(c.name or "/dev/pts/1"))
+              else
+                table.insert(out, tostring(c.pid) .. " " .. tostring(c.name or "/dev/pts/1"))
+              end
+            end
+          elseif s.attached and s.attached > 0 and s.client_pid then
+            if include_session then
+              table.insert(out, s.name .. "\t" .. tostring(s.client_pid) .. "\t" .. (s.attached_list or "/dev/pts/1"))
+            else
+              table.insert(out, tostring(s.client_pid) .. " " .. (s.attached_list or "/dev/pts/1"))
+            end
+          end
+        end
+        return { code = 0, stdout = (#out > 0 and (table.concat(out, "\n") .. "\n") or ""), stderr = "" }
+      end
+      local target = strip_exact(raw_t)
       local s = server.sessions[target]
       if not s then
         return { code = 1, stdout = "", stderr = "can't find session: " .. tostring(target) }
@@ -421,15 +445,20 @@ function M.setup_fresh_womni(env)
   local tmux = require("womni.tmux")
   local util = require("womni.util")
 
-  review.stop_poll_timer()
+  review.reset()
   journal.stop()
   providers.stop_all_watches()
+  require("womni.providers.copilot").set_list_runner(nil)
+  require("womni.actions").reset_hook_warnings()
+  require("womni.menu").close()
   sidebar.reset()
   require("womni.splash").reset()
   require("womni.git").reset()
   require("womni.notify").reset()
   status.reset()
+  terminal.set_jobpid(nil)
   store.reset()
+  womni.reset_activated()
 
   -- Reset tabs back to a single clean empty buffer
   vim.cmd("silent! tabonly!")

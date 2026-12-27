@@ -2,11 +2,19 @@
 
 Standalone Neovim Lua plugin for managing concurrent **Codex**, **GitHub Copilot**, and **`agy`** CLI agent sessions (plus ordinary shells) in Neovim terminals backed by a dedicated private tmux server.
 
+## Typical Workflow
+
+1. **Organize by Space:** Create a Space per repo (`N` or `[+]`), or right-click a git Space to spin up a grouped child worktree for parallel branches.
+2. **Launch & switch in place:** Start Codex, Copilot, `agy`, or a Shell inside a Space (`a` / `[+]`). Clicking sessions in the sidebar swaps them in place while protecting open code buffers — use `v`/`s` or right-click when you want side-by-side splits.
+3. **Run in parallel, triage from anywhere:** Keep coding while agents work in the background. Live status rolls up in the bottom **Agents** drawer (and your terminal tab title), with focus-aware notifications only when an agent needs input or finishes.
+4. **Jump & return:** Press `<M-a> n` (`:WomniNextInput`) or `<M-a> d` (`:WomniNextDone`) from Normal or Terminal mode to jump straight to the next agent needing attention, then `<M-a> b` (`:WomniBack`) to snap back to your exact previous pane.
+5. **Close Neovim fearlessly:** Sessions stay alive on the private `-L womni` tmux server and reconnect cleanly the next time you run `:Womni`.
+
 ## Features
 
 - **Spaces & Git Worktrees:** Neovim tabpages with per-Space `:tcd`, async git branch/status badges (`branch ↑N ↓M *`), and grouped child git worktree Spaces (`:WomniWorktree`).
 - **Persistent Private tmux Backend:** Sessions run on a dedicated `-L womni` tmux server — survive Neovim restarts without touching your personal tmux sessions.
-- **Agents & Spaces Sidebar:** Toggle between triage-sorted **Agents** view and repo-grouped **Spaces** view. Swap-in-place pane switching (`open_mode = "reuse"`) protects open code buffers, with explicit vertical/horizontal splits (`v`/`s` or right-click) when you want them.
+- **Spaces & Agents Sidebar:** Default combined sidebar with repo-grouped **Spaces** at the top and a collapsible **Agents** triage drawer anchored at the bottom (`<Tab>` or the header link switches to the full-height **Agents** view). Swap-in-place pane switching (`open_mode = "reuse"`) protects open code buffers, with explicit vertical/horizontal splits (`v`/`s` or right-click) when you want them.
 - **Fast Triage & Notifications:** `<M-a>` popup menu (Normal & Terminal mode), `:WomniNextInput` / `:WomniNextDone` / `:WomniBack`, `:WomniGoto` fuzzy jumper, live terminal tab/window title attention counts, and focus-aware notifications (`vim.notify` when focused, `OSC 9` + optional bell when unfocused) only on terminal-until-user-interaction transitions (`Needs you` when not actively viewed, and `Done`).
 - **Native Terminal Ergonomics:** Mouse wheel and `PageUp`/`PageDown` scrolling via tmux copy-mode, `:WomniScrollback` scratch buffer, and a right-click pane context menu (Split / Zoom / Paste / Scrollback / Close + per-pane right-click passthrough toggle).
 - **First-Class Agent Tracking:** Hooks and native tracking for **Codex**, **GitHub Copilot CLI** (`--session-id`, live `events.jsonl` tailing even with hooks disabled, `:WomniCopilotResume`, `$COPILOT_HOME`), and **`agy`**, plus automatic promotion and tracking when launching an agent inside an ordinary `Shell` pane.
@@ -64,7 +72,7 @@ Using [`lazy.nvim`](https://github.com/folke/lazy.nvim):
 | `<CR>` | Open, focus, or toggle the selected item |
 | `v` | Open session in a vertical split |
 | `s` | Open session in a horizontal split |
-| `<Tab>` | Toggle between **Agents** and **Spaces** views |
+| `<Tab>` | Toggle between combined **Spaces** and full-height **Agents** views |
 | `<Space>` / `za` | Fold or unfold the selected group |
 | `a` / `+` | New session or Space |
 | `N` | New Space |
@@ -79,7 +87,7 @@ Using [`lazy.nvim`](https://github.com/folke/lazy.nvim):
 
 ### Mouse & Panes
 
-- **Sidebar:** Left-click a row to switch or open (click the arrow to fold, or `[+]` to add). Right-click a Space or session row for its context menu (including worktree actions on Spaces).
+- **Sidebar:** Left-click a row to switch or open (click the top `◈ womni` bar to open the menu, click an arrow or the bottom `Agents` header to fold, or click `[+]` to add). Right-click anywhere in the sidebar (Space, session, group, or blank area) for a context menu (including git worktree actions on Spaces).
 - **Main panes:** Right-click opens the pane context menu (Rename, Split right/down, Zoom/Unzoom, Paste, Scrollback, `Send right-clicks to pane` per-buffer passthrough toggle, Close pane, Stop/Forget). Re-enable right-click interception anytime via `<M-a> P`.
 - **Scrolling:** Mouse wheel and `PageUp`/`PageDown` (or `S-PageUp`/`S-PageDown`) scroll tmux history natively in-place. Press `Esc` or scroll back to the bottom to return to live input. `:WomniScrollback` opens full scrollback in a Neovim scratch buffer.
 
@@ -91,7 +99,8 @@ Using [`lazy.nvim`](https://github.com/folke/lazy.nvim):
 | `⠋` | Working |
 | `✓` | Done (unread completion) |
 | `○` | Idle |
-| `?` | Unknown |
+| `◌` | Initial (started, awaiting first telemetry) |
+| `?` | Unknown (detached or unverified state) |
 | `■` | Stopped |
 
 - **Codex:** Hook config at `~/.codex/hooks.json`.
@@ -109,7 +118,7 @@ Using [`lazy.nvim`](https://github.com/folke/lazy.nvim):
 
 ```lua
 require("womni").setup({
-  default_view = "agents",      -- "agents" | "spaces"
+  default_view = "spaces",      -- "spaces" | "agents"
   open_mode = "reuse",          -- "reuse" | "vsplit"
   pane_right_click = true,      -- right-click main panes for split/zoom/close menu
   click_to_open = true,         -- left/right-click support in the sidebar
@@ -156,6 +165,7 @@ require("womni").setup({
     needs_you = "!",
     done = "✓",
     idle = "○",
+    initial = "◌",
     unknown = "?",
     stopped = "■",
     warn = "⚠",
@@ -174,7 +184,7 @@ require("womni").setup({
 | --- | --- |
 | `:Womni` | Open or focus the global sidebar |
 | `:WomniStart <provider> [cwd]` | Start `codex`, `copilot`, `agy`, or `shell` in the active Space |
-| `:WomniToggleView` | Switch sidebar between **Agents** and **Spaces** views |
+| `:WomniToggleView` | Switch sidebar between combined **Spaces** and full-height **Agents** views |
 | `:WomniMenu` | Open the floating popup menu (also `<M-a>`) |
 | `:WomniNextInput` | Jump to the oldest `Needs you` agent across all Spaces |
 | `:WomniNextDone` | Jump to the oldest unread `Done` agent across all Spaces |

@@ -28,6 +28,8 @@ function M.apply_event(sess, ev, opts)
   local ts = tonumber(ev.ts) or util.now()
   local changed = false
   local dry_run = opts and opts.dry_run
+  local silent = opts and opts.silent == true
+  local has_pending = type(sess.pending_requests) == "table" and next(sess.pending_requests) ~= nil
 
   if ev.native_id and ev.native_id ~= "" then
     if not sess.native_id or sess.native_id == "" or ev_name == "SessionStart" then
@@ -42,37 +44,58 @@ function M.apply_event(sess, ev, opts)
   end
 
   if ev_name == "SessionStart" then
-    if sess.status == "unknown" or sess.status == "stopped" then
-      status.transition(sess, "idle", { ts = ts })
+    if sess.status == "initial" or sess.status == "unknown" or sess.status == "stopped" then
+      status.transition(sess, "idle", { ts = ts, silent = silent })
       changed = true
     end
-  elseif ev_name == "UserPromptSubmit" or ev_name == "PreToolUse" then
+  elseif ev_name == "UserPromptSubmit" then
+    sess.pending_requests = nil
     sess.active_request_id = nil
-    status.transition(sess, "working", { ts = ts })
+    status.transition(sess, "working", { ts = ts, silent = silent })
     changed = true
+  elseif ev_name == "PreToolUse" then
+    if not has_pending then
+      sess.active_request_id = nil
+      status.transition(sess, "working", { ts = ts, silent = silent })
+      changed = true
+    end
   elseif ev_name == "PermissionRequest" then
+    local req_id = (ev.request_id and ev.request_id ~= "") and ev.request_id or "__codex__"
+    sess.pending_requests = sess.pending_requests or {}
+    sess.pending_requests[req_id] = ts
     sess.active_request_id = ev.request_id
     local reason = ev.tool_name and ("approve " .. ev.tool_name) or "permission required"
-    status.transition(sess, "needs_you", { ts = ts, reason = reason, source = "hook" })
+    status.transition(sess, "needs_you", { ts = ts, reason = reason, source = "hook", silent = silent })
     changed = true
   elseif ev_name == "PostToolUse" or ev_name == "PostToolUseFailure" then
-    -- Tool completed/failed/denied after approval/execution; back to working until Stop
-    if sess.status == "needs_you" then
+    -- Tool completed/failed/denied after approval/execution; back to working only when all pending requests finish
+    local req_id = (ev.request_id and ev.request_id ~= "") and ev.request_id or "__codex__"
+    if sess.pending_requests then
+      sess.pending_requests[req_id] = nil
+      if next(sess.pending_requests) == nil then
+        sess.pending_requests = nil
+      end
+    end
+    local still_pending = type(sess.pending_requests) == "table" and next(sess.pending_requests) ~= nil
+    if sess.status == "needs_you" and not still_pending then
       sess.active_request_id = nil
-      status.transition(sess, "working", { ts = ts })
+      status.transition(sess, "working", { ts = ts, silent = silent })
       changed = true
     end
   elseif ev_name == "Interrupt" then
+    sess.pending_requests = nil
     sess.active_request_id = nil
-    status.transition(sess, "idle", { ts = ts })
+    status.transition(sess, "idle", { ts = ts, silent = silent })
     changed = true
   elseif ev_name == "Stop" then
+    sess.pending_requests = nil
     sess.active_request_id = nil
-    status.transition(sess, "done", { ts = ts })
+    status.transition(sess, "done", { ts = ts, silent = silent })
     changed = true
   elseif ev_name == "SessionEnd" then
+    sess.pending_requests = nil
     sess.active_request_id = nil
-    status.transition(sess, "idle", { ts = ts })
+    status.transition(sess, "idle", { ts = ts, silent = silent })
     changed = true
   end
 

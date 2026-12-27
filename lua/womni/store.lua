@@ -15,10 +15,11 @@ local function empty_state()
     sessions = {},
     unmatched = {},
     active_space_id = nil,
-    sidebar_view = opts.default_view or "agents",
+    sidebar_view = opts.default_view or "spaces",
     sidebar_width = opts.sidebar_width or 36,
     collapsed_groups = {},
     unmatched_collapsed = false,
+    agents_section_collapsed = false,
     audit_stale = false,
     audit_error = nil,
     audit_done = false,
@@ -28,8 +29,13 @@ end
 
 M.state = empty_state()
 local baseline = nil
+local loaded_path = nil
 local state_unreadable = false
 local load_error = nil
+
+local function is_json_object(tbl)
+  return type(tbl) == "table" and not (vim.islist(tbl) and #tbl > 0)
+end
 
 function M.is_unreadable()
   return state_unreadable
@@ -50,6 +56,7 @@ end
 function M.reset()
   M.state = empty_state()
   baseline = nil
+  loaded_path = nil
   state_unreadable = false
   load_error = nil
   M.notify()
@@ -135,6 +142,7 @@ function M.serialize()
     sidebar_width = M.state.sidebar_width,
     collapsed_groups = M.state.collapsed_groups,
     unmatched_collapsed = M.state.unmatched_collapsed == true,
+    agents_section_collapsed = M.state.agents_section_collapsed == true,
   }
 end
 
@@ -168,15 +176,19 @@ end
 local function acquire_lock(lock_path)
   local pid = tostring(vim.uv.os_getpid())
   for _ = 1, 20 do
-    local ok = vim.uv.fs_symlink(pid, lock_path)
+    local ok, err, code = vim.uv.fs_symlink(pid, lock_path)
     if ok then
       return true, nil
+    end
+    local is_exists = (code == "EEXIST") or (type(err) == "string" and err:find("EEXIST", 1, true) ~= nil)
+    if not is_exists then
+      return false, "could not acquire state lock: " .. lock_path .. " (" .. tostring(err) .. ")"
     end
     local owner = vim.uv.fs_readlink(lock_path)
     local owner_pid = tonumber(owner)
     if owner_pid then
-      local _, _, code = vim.uv.kill(owner_pid, 0)
-      if code == "ESRCH" and vim.uv.fs_readlink(lock_path) == owner then
+      local _, _, kcode = vim.uv.kill(owner_pid, 0)
+      if kcode == "ESRCH" and vim.uv.fs_readlink(lock_path) == owner then
         pcall(vim.uv.fs_unlink, lock_path)
       end
     end
@@ -208,10 +220,17 @@ function M.save(path, opts)
     local disk = nil
     if util.file_exists(target) then
       local parsed, rerr = util.read_json(target)
-      if type(parsed) ~= "table" then
-        return false, "refusing to overwrite unreadable state file: " .. tostring(rerr or "invalid store JSON")
+      if not is_json_object(parsed)
+        or (parsed.spaces ~= nil and type(parsed.spaces) ~= "table")
+        or (parsed.sessions ~= nil and type(parsed.sessions) ~= "table")
+      then
+        if not opts.force then
+          return false, "refusing to overwrite unreadable state file: " .. tostring(rerr or "invalid store JSON")
+        end
+        disk = nil
+      else
+        disk = parsed
       end
-      disk = parsed
     end
     local merged = cur_ser
     if type(disk) == "table" then
@@ -330,6 +349,20 @@ function M.save(path, opts)
         active_id = out_spaces[1] and out_spaces[1].id or nil
       end
 
+      local next_unmatched_collapsed
+      if baseline ~= nil and cur_ser.unmatched_collapsed ~= base.unmatched_collapsed then
+        next_unmatched_collapsed = cur_ser.unmatched_collapsed == true
+      else
+        next_unmatched_collapsed = disk.unmatched_collapsed == true
+      end
+
+      local next_agents_section_collapsed
+      if baseline ~= nil and cur_ser.agents_section_collapsed ~= base.agents_section_collapsed then
+        next_agents_section_collapsed = cur_ser.agents_section_collapsed == true
+      else
+        next_agents_section_collapsed = disk.agents_section_collapsed == true
+      end
+
       merged = {
         version = SCHEMA_VERSION,
         spaces = out_spaces,
@@ -340,8 +373,8 @@ function M.save(path, opts)
         sidebar_width = (baseline ~= nil and not vim.deep_equal(cur_ser.sidebar_width, base.sidebar_width))
           and cur_ser.sidebar_width or (disk.sidebar_width or cur_ser.sidebar_width),
         collapsed_groups = merge_fields(disk.collapsed_groups, base.collapsed_groups, cur_ser.collapsed_groups),
-        unmatched_collapsed = (baseline ~= nil and cur_ser.unmatched_collapsed ~= base.unmatched_collapsed)
-          and cur_ser.unmatched_collapsed or (disk.unmatched_collapsed == true),
+        unmatched_collapsed = next_unmatched_collapsed,
+        agents_section_collapsed = next_agents_section_collapsed,
       }
     end
     local ok, err = util.atomic_write_json(target, merged)
@@ -349,6 +382,9 @@ function M.save(path, opts)
       -- Only advance baseline for what this instance actually holds in memory;
       -- external entries merged onto disk will be adopted on the next refresh().
       baseline = vim.deepcopy(cur_ser)
+      loaded_path = target
+      state_unreadable = false
+      load_error = nil
     end
     return ok, err
   end)
@@ -370,22 +406,33 @@ function M.refresh(path)
     return true, nil
   end
   local disk, err = util.read_json(target)
-  if type(disk) ~= "table" then
+  if not is_json_object(disk)
+    or (disk.spaces ~= nil and type(disk.spaces) ~= "table")
+    or (disk.sessions ~= nil and type(disk.sessions) ~= "table")
+  then
     state_unreadable = true
     load_error = tostring(err or "invalid store JSON")
     return false, load_error
   end
+  state_unreadable = false
+  load_error = nil
   if baseline == nil then
-    return M.load(target)
+    if #M.state.spaces == 0 and next(M.state.sessions) == nil then
+      return M.load(target)
+    end
+    return true, nil
   end
   local cur_ser = M.serialize()
   local changed = false
+  local next_baseline = vim.deepcopy(disk)
+  local retained_deleted_spaces = {}
+  local retained_deleted_sessions = {}
 
   -- Merge new/updated spaces from disk into live state in-place
   local base_spaces = index_spaces_by_id(baseline.spaces)
   local disk_spaces = index_spaces_by_id(disk.spaces)
   for _, dsp in ipairs(disk.spaces or {}) do
-    if dsp.id then
+    if type(dsp) == "table" and dsp.id then
       local local_sp = M.get_space(dsp.id)
       local bsp = base_spaces[dsp.id]
       if not local_sp and not bsp then
@@ -404,7 +451,7 @@ function M.refresh(path)
         })
         changed = true
       elseif local_sp and bsp then
-        for _, field in ipairs({ "name", "dir", "collapsed" }) do
+        for _, field in ipairs({ "name", "dir", "layout", "last_focused", "parent_space_id", "is_worktree", "collapsed" }) do
           if vim.deep_equal(local_sp[field], bsp[field]) and not vim.deep_equal(dsp[field], bsp[field]) then
             local_sp[field] = vim.deepcopy(dsp[field])
             changed = true
@@ -416,12 +463,16 @@ function M.refresh(path)
   for i = #M.state.spaces, 1, -1 do
     local sp = M.state.spaces[i]
     local bsp = base_spaces[sp.id]
-    if bsp and not disk_spaces[sp.id] and vim.deep_equal(serialize_space(sp), bsp) then
-      table.remove(M.state.spaces, i)
-      if M.state.active_space_id == sp.id then
-        M.state.active_space_id = M.state.spaces[1] and M.state.spaces[1].id or nil
+    if bsp and not disk_spaces[sp.id] then
+      if vim.deep_equal(serialize_space(sp), bsp) then
+        table.remove(M.state.spaces, i)
+        if M.state.active_space_id == sp.id then
+          M.state.active_space_id = M.state.spaces[1] and M.state.spaces[1].id or nil
+        end
+        changed = true
+      else
+        retained_deleted_spaces[sp.id] = vim.deepcopy(bsp)
       end
-      changed = true
     end
   end
 
@@ -429,72 +480,78 @@ function M.refresh(path)
   local base_sessions = type(baseline.sessions) == "table" and baseline.sessions or {}
   local disk_sessions = type(disk.sessions) == "table" and disk.sessions or {}
   for id, ds in pairs(disk_sessions) do
-    local ls = M.state.sessions[id]
-    local bs = base_sessions[id]
-    if not ls and not bs then
-      M.state.sessions[id] = {
-        id = ds.id or id,
-        run_id = ds.run_id,
-        space_id = ds.space_id,
-        provider = ds.provider or "shell",
-        active_provider = ds.active_provider,
-        custom_cmd = ds.custom_cmd,
-        label = ds.label,
-        term_title = ds.term_title,
-        cwd = ds.cwd or vim.fn.getcwd(),
-        native_id = ds.native_id,
-        tmux_session = ds.tmux_session or ("womni-" .. (ds.id or id)),
-        status = ds.status or "stopped",
-        needs_you_since = ds.needs_you_since,
-        needs_you_reason = ds.needs_you_reason,
-        needs_you_source = ds.needs_you_source,
-        pre_title_status = ds.pre_title_status,
-        working_since = ds.working_since,
-        done_since = ds.done_since,
-        last_exit_code = ds.last_exit_code,
-        last_error = ds.last_error,
-        created_at = ds.created_at or util.now(),
-        updated_at = ds.updated_at or util.now(),
-        last_turn_id = ds.last_turn_id,
-        active_request_id = ds.active_request_id,
-        bufnr = nil,
-        job_id = nil,
-        placeholder_bufnr = nil,
-        attached_elsewhere = false,
-        uncertain_owner = false,
-        seen_event_ids = {},
-        journal_offset = tonumber(ds.journal_offset) or 0,
-        copilot_events_offset = type(ds.copilot_events_offset) == "number" and ds.copilot_events_offset or nil,
-        pending_requests = type(ds.pending_requests) == "table" and vim.deepcopy(ds.pending_requests) or nil,
-      }
-      changed = true
-    elseif ls and bs then
-      if ds.run_id ~= bs.run_id and ls.run_id == bs.run_id then
-        -- Superseded run: adopt run metadata together
-        for k, _ in pairs(bs) do
-          if ds[k] == nil then
-            ls[k] = nil
-          end
-        end
-        for k, v in pairs(ds) do
-          ls[k] = vim.deepcopy(v)
-        end
-        ls.seen_event_ids = {}
-        ls.journal_offset = tonumber(ds.journal_offset) or 0
+    if type(ds) == "table" then
+      local ls = M.state.sessions[id]
+      local bs = base_sessions[id]
+      if not ls and not bs then
+        M.state.sessions[id] = {
+          id = ds.id or id,
+          run_id = ds.run_id,
+          space_id = ds.space_id,
+          provider = ds.provider or "shell",
+          active_provider = ds.active_provider,
+          custom_cmd = ds.custom_cmd,
+          label = ds.label,
+          term_title = ds.term_title,
+          cwd = ds.cwd or vim.fn.getcwd(),
+          native_id = ds.native_id,
+          tmux_session = ds.tmux_session or ("womni-" .. (ds.id or id)),
+          status = ds.status or "stopped",
+          needs_you_since = ds.needs_you_since,
+          needs_you_reason = ds.needs_you_reason,
+          needs_you_source = ds.needs_you_source,
+          pre_title_status = ds.pre_title_status,
+          working_since = ds.working_since,
+          done_since = ds.done_since,
+          last_exit_code = ds.last_exit_code,
+          last_error = ds.last_error,
+          created_at = ds.created_at or util.now(),
+          updated_at = ds.updated_at or util.now(),
+          last_turn_id = ds.last_turn_id,
+          active_request_id = ds.active_request_id,
+          bufnr = nil,
+          job_id = nil,
+          placeholder_bufnr = nil,
+          attached_elsewhere = false,
+          uncertain_owner = false,
+          seen_event_ids = {},
+          journal_offset = tonumber(ds.journal_offset) or 0,
+          copilot_events_offset = type(ds.copilot_events_offset) == "number" and ds.copilot_events_offset or nil,
+          pending_requests = type(ds.pending_requests) == "table" and vim.deepcopy(ds.pending_requests) or nil,
+        }
         changed = true
-      else
-        local cs = cur_ser.sessions[id] or {}
-        for k, dv in pairs(ds) do
-          if vim.deep_equal(cs[k], bs[k]) and not vim.deep_equal(dv, bs[k]) then
-            ls[k] = vim.deepcopy(dv)
-            changed = true
+      elseif ls and bs then
+        if ds.run_id ~= bs.run_id and ls.run_id == bs.run_id then
+          -- Superseded run: adopt run metadata together and detach stale runtime handles
+          for k, _ in pairs(bs) do
+            if ds[k] == nil then
+              ls[k] = nil
+            end
           end
-        end
-        -- Clear fields removed on disk when unchanged locally
-        for k, bv in pairs(bs) do
-          if ds[k] == nil and vim.deep_equal(cs[k], bv) then
-            ls[k] = nil
-            changed = true
+          for k, v in pairs(ds) do
+            ls[k] = vim.deepcopy(v)
+          end
+          ls.bufnr = nil
+          ls.job_id = nil
+          ls.attached_elsewhere = false
+          ls.uncertain_owner = false
+          ls.seen_event_ids = {}
+          ls.journal_offset = tonumber(ds.journal_offset) or 0
+          changed = true
+        else
+          local cs = cur_ser.sessions[id] or {}
+          for k, dv in pairs(ds) do
+            if vim.deep_equal(cs[k], bs[k]) and not vim.deep_equal(dv, bs[k]) then
+              ls[k] = vim.deepcopy(dv)
+              changed = true
+            end
+          end
+          -- Clear fields removed on disk when unchanged locally
+          for k, bv in pairs(bs) do
+            if ds[k] == nil and vim.deep_equal(cs[k], bv) then
+              ls[k] = nil
+              changed = true
+            end
           end
         end
       end
@@ -502,13 +559,71 @@ function M.refresh(path)
   end
   for id, bs in pairs(base_sessions) do
     local ls = M.state.sessions[id]
-    if ls and not disk_sessions[id] and vim.deep_equal(serialize_session(ls), bs) then
-      M.state.sessions[id] = nil
-      changed = true
+    if ls and not disk_sessions[id] then
+      if vim.deep_equal(serialize_session(ls), bs) then
+        M.state.sessions[id] = nil
+        changed = true
+      else
+        retained_deleted_sessions[id] = vim.deepcopy(bs)
+      end
     end
   end
 
-  baseline = vim.deepcopy(disk)
+  -- Merge top-level UI/selection fields when unchanged locally
+  if vim.deep_equal(cur_ser.sidebar_view, baseline.sidebar_view) and not vim.deep_equal(disk.sidebar_view, baseline.sidebar_view) and disk.sidebar_view ~= nil then
+    M.state.sidebar_view = disk.sidebar_view
+    changed = true
+  end
+  if vim.deep_equal(cur_ser.sidebar_width, baseline.sidebar_width) and not vim.deep_equal(disk.sidebar_width, baseline.sidebar_width) and disk.sidebar_width ~= nil then
+    M.state.sidebar_width = disk.sidebar_width
+    changed = true
+  end
+  if cur_ser.unmatched_collapsed == (baseline.unmatched_collapsed == true) and (disk.unmatched_collapsed == true) ~= (baseline.unmatched_collapsed == true) then
+    M.state.unmatched_collapsed = disk.unmatched_collapsed == true
+    changed = true
+  end
+  if cur_ser.agents_section_collapsed == (baseline.agents_section_collapsed == true) and (disk.agents_section_collapsed == true) ~= (baseline.agents_section_collapsed == true) then
+    M.state.agents_section_collapsed = disk.agents_section_collapsed == true
+    changed = true
+  end
+  if cur_ser.active_space_id == baseline.active_space_id and disk.active_space_id ~= baseline.active_space_id then
+    if disk.active_space_id == nil or M.get_space(disk.active_space_id) then
+      M.state.active_space_id = disk.active_space_id
+      changed = true
+    end
+  end
+  if type(disk.collapsed_groups) == "table" then
+    local base_cg = type(baseline.collapsed_groups) == "table" and baseline.collapsed_groups or {}
+    local cur_cg = type(cur_ser.collapsed_groups) == "table" and cur_ser.collapsed_groups or {}
+    M.state.collapsed_groups = M.state.collapsed_groups or {}
+    for k, dv in pairs(disk.collapsed_groups) do
+      if vim.deep_equal(cur_cg[k], base_cg[k]) and not vim.deep_equal(dv, base_cg[k]) then
+        M.state.collapsed_groups[k] = vim.deepcopy(dv)
+        changed = true
+      end
+    end
+    for k, bv in pairs(base_cg) do
+      if disk.collapsed_groups[k] == nil and vim.deep_equal(cur_cg[k], bv) then
+        M.state.collapsed_groups[k] = nil
+        changed = true
+      end
+    end
+  end
+
+  if next(retained_deleted_spaces) ~= nil then
+    next_baseline.spaces = type(next_baseline.spaces) == "table" and next_baseline.spaces or {}
+    for _, bsp in pairs(retained_deleted_spaces) do
+      table.insert(next_baseline.spaces, bsp)
+    end
+  end
+  if next(retained_deleted_sessions) ~= nil then
+    next_baseline.sessions = type(next_baseline.sessions) == "table" and next_baseline.sessions or {}
+    for id, bs in pairs(retained_deleted_sessions) do
+      next_baseline.sessions[id] = bs
+    end
+  end
+  baseline = next_baseline
+  loaded_path = target
   if changed then
     M.notify()
   end
@@ -520,6 +635,11 @@ function M.load(path)
   local stat, stat_err, stat_code = vim.uv.fs_stat(target)
   if not stat then
     if stat_code == "ENOENT" or (type(stat_err) == "string" and stat_err:find("ENOENT", 1, true)) then
+      if loaded_path ~= nil and loaded_path ~= target then
+        M.state = empty_state()
+        baseline = nil
+      end
+      loaded_path = target
       state_unreadable = false
       load_error = nil
       return false, stat_err
@@ -534,11 +654,14 @@ function M.load(path)
     load_error = tostring(err or "json decode failed")
     return false, load_error
   end
-  if type(data) ~= "table" then
+  if not is_json_object(data) then
     state_unreadable = true
     load_error = "invalid store data"
     return false, load_error
   end
+  loaded_path = target
+  state_unreadable = false
+  load_error = nil
   local fresh = empty_state()
   fresh.version = data.version or SCHEMA_VERSION
   if type(data.spaces) == "table" then
@@ -614,6 +737,9 @@ function M.load(path)
   end
   if type(data.unmatched_collapsed) == "boolean" then
     fresh.unmatched_collapsed = data.unmatched_collapsed
+  end
+  if type(data.agents_section_collapsed) == "boolean" then
+    fresh.agents_section_collapsed = data.agents_section_collapsed
   end
   fresh.active_space_id = data.active_space_id
   M.state = fresh
