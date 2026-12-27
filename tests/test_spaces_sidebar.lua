@@ -1303,4 +1303,40 @@ H.test("fresh agents start in Initial (◌) separately from unverified Unknown (
   sidebar.close()
 end)
 
+H.test("crushed sidebar auto-recovers saved width on resize and after closing temporary split", function()
+  local env_cw = H.new_temp_env()
+  H.setup_fresh_womni(env_cw)
+  local sp = spaces.create_space("cw-repo", env_cw.space_a)
+  store.state.sidebar_width = 36
+  sidebar.open()
+  local sb_win = sidebar.find_win_in_tab(sp.tabpage)
+  local expected = math.min(36, math.max(12, vim.o.columns - 15))
+  H.assert_eq(vim.api.nvim_win_get_width(sb_win), expected, "initial sidebar width matches saved width")
+
+  -- 1. Crushing sidebar to 1 column and firing on_win_resized restores width without clobbering saved width
+  vim.api.nvim_win_set_width(sb_win, 1)
+  H.assert_eq(vim.api.nvim_win_get_width(sb_win), 1, "sidebar crushed to 1 col")
+  sidebar.on_win_resized()
+  H.assert_eq(vim.api.nvim_win_get_width(sb_win), expected, "sidebar auto-recovered from 1 col")
+  H.assert_eq(store.state.sidebar_width, 36, "saved sidebar_width not overwritten by crushed width")
+  H.assert_true(vim.wo[sb_win][0].winfixwidth, "winfixwidth re-asserted")
+
+  -- 2. Opening a temporary split (e.g. git commit), crushing sidebar, and closing split restores width
+  local main_win = spaces.main_windows(sp.tabpage)[1]
+  vim.api.nvim_set_current_win(main_win)
+  vim.cmd("rightbelow vsplit")
+  local tmp_win = vim.api.nvim_get_current_win()
+  vim.api.nvim_win_set_width(sb_win, 2)
+  vim.api.nvim_win_close(tmp_win, true)
+  H.assert_true(vim.wait(500, function()
+    return vim.api.nvim_win_is_valid(sb_win) and vim.api.nvim_win_get_width(sb_win) == expected
+  end, 10), "WinClosed scheduled recovery restored sidebar width")
+
+  -- 3. Intentional user resize (>= 16) still updates store.state.sidebar_width
+  vim.api.nvim_win_set_width(sb_win, 42)
+  sidebar.on_win_resized()
+  H.assert_eq(store.state.sidebar_width, 42, "intentional resize updates saved width")
+  sidebar.close()
+end)
+
 H.summary("test_spaces_sidebar")

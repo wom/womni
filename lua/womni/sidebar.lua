@@ -7,6 +7,7 @@ local util = require("womni.util")
 local M = {}
 
 local ns = vim.api.nvim_create_namespace("womni_sidebar")
+local MIN_SIDEBAR_WIDTH = 16
 
 local sidebar_buf = nil
 local is_open = false
@@ -1198,6 +1199,37 @@ local function ensure_buf()
   return buf
 end
 
+function M.ensure_width(win)
+  if not is_open or sync_guard then
+    return false
+  end
+  win = win or M.find_win_in_tab(vim.api.nvim_get_current_tabpage())
+  if not win or not vim.api.nvim_win_is_valid(win) then
+    return false
+  end
+  local tab = vim.api.nvim_win_get_tabpage(win)
+  if count_non_floating_wins(tab) <= 1 then
+    return false
+  end
+  local w = vim.api.nvim_win_get_width(win)
+  if w >= MIN_SIDEBAR_WIDTH then
+    return false
+  end
+  local desired = store.state.sidebar_width or config.get().sidebar_width or 36
+  local safe_width = math.min(desired, math.max(12, vim.o.columns - 15))
+  if safe_width <= w then
+    return false
+  end
+  sync_guard = true
+  pcall(vim.api.nvim_win_set_width, win, safe_width)
+  pcall(function()
+    vim.wo[win][0].winfixwidth = true
+  end)
+  sync_guard = false
+  M.render()
+  return true
+end
+
 function M.on_win_resized()
   if not is_open or sync_guard then
     return
@@ -1206,8 +1238,15 @@ function M.on_win_resized()
   if win and vim.api.nvim_win_is_valid(win) then
     local w = vim.api.nvim_win_get_width(win)
     local h = vim.api.nvim_win_get_height(win)
+    if w < MIN_SIDEBAR_WIDTH then
+      M.ensure_width(win)
+      vim.schedule(function()
+        M.ensure_width()
+      end)
+      return
+    end
     local persisted = false
-    if w >= 16 and w ~= store.state.sidebar_width then
+    if w >= MIN_SIDEBAR_WIDTH and w ~= store.state.sidebar_width then
       store.state.sidebar_width = w
       for _, tab in ipairs(vim.api.nvim_list_tabpages()) do
         local other = M.find_win_in_tab(tab)

@@ -450,7 +450,9 @@ local function register_autocmds()
       if sidebar.is_open() then
         local cur_win = vim.api.nvim_get_current_win()
         if not sidebar.is_sidebar_win(cur_win) and not spaces.is_floating_win(cur_win) then
-          sidebar.render()
+          if not sidebar.ensure_width() then
+            sidebar.render()
+          end
         end
       end
     end,
@@ -460,6 +462,11 @@ local function register_autocmds()
     group = augroup,
     callback = function(ev)
       spaces.on_win_closed(ev.match)
+      if sidebar.is_open() then
+        vim.schedule(function()
+          sidebar.ensure_width()
+        end)
+      end
     end,
   })
 
