@@ -76,6 +76,7 @@ function M.new_temp_env()
     hooks_dir = hooks_dir,
     codex_hooks = vim.fs.joinpath(hooks_dir, "codex_hooks.json"),
     copilot_hooks = vim.fs.joinpath(hooks_dir, "copilot_womni.json"),
+    claude_hooks = vim.fs.joinpath(hooks_dir, "claude_settings.json"),
     agy_hooks = vim.fs.joinpath(hooks_dir, "agy_hooks.json"),
     space_a = space_a,
     space_b = space_b,
@@ -476,6 +477,7 @@ function M.setup_fresh_womni(env)
     hooks = {
       codex_path = env.codex_hooks,
       copilot_path = env.copilot_hooks,
+      claude_path = env.claude_hooks,
       agy_path = env.agy_hooks,
     },
     auto_open_on_empty = false,

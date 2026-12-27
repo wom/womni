@@ -1,11 +1,11 @@
 # womni
 
-Standalone Neovim Lua plugin for managing concurrent **Codex**, **GitHub Copilot**, and **`agy`** CLI agent sessions (plus ordinary shells) in Neovim terminals backed by a dedicated private tmux server.
+Standalone Neovim Lua plugin for managing concurrent **Codex**, **GitHub Copilot**, **Claude Code**, and **`agy`** CLI agent sessions (plus ordinary shells) in Neovim terminals backed by a dedicated private tmux server.
 
 ## Typical Workflow
 
 1. **Organize by Space:** Create a Space per repo (`N` or `[+]`), or right-click a git Space to spin up a grouped child worktree for parallel branches.
-2. **Launch & switch in place:** Start Codex, Copilot, `agy`, or a Shell inside a Space (`a` / `[+]`). Clicking sessions in the sidebar swaps them in place while protecting open code buffers — use `v`/`s` or right-click when you want side-by-side splits.
+2. **Launch & switch in place:** Start Codex, Copilot, Claude Code, `agy`, or a Shell inside a Space (`a` / `[+]`). Clicking sessions in the sidebar swaps them in place while protecting open code buffers — use `v`/`s` or right-click when you want side-by-side splits.
 3. **Run in parallel, triage from anywhere:** Keep coding while agents work in the background. Live status rolls up in the bottom **Agents** drawer (and your terminal tab title), with focus-aware notifications only when an agent needs input or finishes.
 4. **Jump & return:** Press `<M-a> n` (`:WomniNextInput`) or `<M-a> d` (`:WomniNextDone`) from Normal or Terminal mode to jump straight to the next agent needing attention, then `<M-a> b` (`:WomniBack`) to snap back to your exact previous pane.
 5. **Close Neovim fearlessly:** Sessions stay alive on the private `-L womni` tmux server and reconnect cleanly the next time you run `:Womni`.
@@ -17,7 +17,7 @@ Standalone Neovim Lua plugin for managing concurrent **Codex**, **GitHub Copilot
 - **Spaces & Agents Sidebar:** Default combined sidebar with repo-grouped **Spaces** at the top and a collapsible **Agents** triage drawer anchored at the bottom (`<Tab>` or the header link switches to the full-height **Agents** view). Swap-in-place pane switching (`open_mode = "reuse"`) protects open code buffers, with explicit vertical/horizontal splits (`v`/`s` or right-click) when you want them.
 - **Fast Triage & Notifications:** `<M-a>` popup menu (Normal & Terminal mode), `:WomniNextInput` / `:WomniNextDone` / `:WomniBack`, `:WomniGoto` fuzzy jumper, live terminal tab/window title attention counts, and focus-aware notifications (`vim.notify` when focused, `OSC 9` + optional bell when unfocused) only on terminal-until-user-interaction transitions (`Needs you` when not actively viewed, and `Done`).
 - **Native Terminal Ergonomics:** Mouse wheel and `PageUp`/`PageDown` scrolling via tmux copy-mode, `:WomniScrollback` scratch buffer, and a right-click pane context menu (Split / Zoom / Paste / Scrollback / Close + per-pane right-click passthrough toggle).
-- **First-Class Agent Tracking:** Hooks and native tracking for **Codex**, **GitHub Copilot CLI** (`--session-id`, live `events.jsonl` tailing even with hooks disabled, `:WomniCopilotResume`, `$COPILOT_HOME`), and **`agy`**, plus automatic promotion and tracking when launching an agent inside an ordinary `Shell` pane.
+- **First-Class Agent Tracking:** Hooks and native tracking for **Codex**, **GitHub Copilot CLI** (`--session-id`, live `events.jsonl` tailing even with hooks disabled, `:WomniCopilotResume`, `$COPILOT_HOME`), **Claude Code** (`$CLAUDE_CONFIG_DIR/settings.json`), and **`agy`**, plus automatic promotion and tracking when launching an agent inside an ordinary `Shell` pane.
 
 ## Requirements
 
@@ -29,7 +29,7 @@ Standalone Neovim Lua plugin for managing concurrent **Codex**, **GitHub Copilot
 **Optional**
 - `git` (for Space branch/status badges and worktrees)
 - A Nerd Font (for default icons; customizable via `providers.<name>.icon` and `icons`)
-- Any agent CLIs you use (`codex`, `copilot`, `agy`) — plain shells work out of the box
+- Any agent CLIs you use (`codex`, `copilot`, `claude`, `agy`) — plain shells work out of the box
 
 > **Outer tmux tip:** If you run Neovim inside an outer tmux session, add `set -g focus-events on` to your outer tmux config so unfocused notifications and `Done` clearing work reliably (`:checkhealth womni` checks this).
 
@@ -105,8 +105,9 @@ Using [`lazy.nvim`](https://github.com/folke/lazy.nvim):
 
 - **Codex:** Hook config at `~/.codex/hooks.json`.
 - **Copilot:** Hook config at `$COPILOT_HOME/hooks/womni.json` (or `~/.copilot/hooks/womni.json`). Uses a deterministic `--session-id`, live `events.jsonl` tailing (works even with hooks disabled), and `:WomniCopilotResume` to browse and resume saved sessions.
+- **Claude Code:** Hook config merged into `$CLAUDE_CONFIG_DIR/settings.json` (or `~/.claude/settings.json`), preserving existing settings and user hooks; resumes via `claude --resume <id>`.
 - **`agy`:** Hook config at `~/.gemini/config/hooks.json` (under `"womni"`).
-- **Shell:** Ordinary interactive shell; launching `codex`, `copilot`, or `agy` inside it automatically promotes live status tracking and reverts on exit.
+- **Shell:** Ordinary interactive shell; launching `codex`, `copilot`, `claude`, or `agy` inside it automatically promotes live status tracking and reverts on exit.
 
 ### Safety & Privacy
 
@@ -153,11 +154,13 @@ require("womni").setup({
   hooks = {
     codex_path = vim.fs.joinpath(vim.env.HOME or "", ".codex", "hooks.json"),
     copilot_path = vim.fs.joinpath(copilot_home, "hooks", "womni.json"),
+    claude_path = vim.fs.joinpath(claude_config_dir, "settings.json"), -- $CLAUDE_CONFIG_DIR or ~/.claude
     agy_path = vim.fs.joinpath(vim.env.HOME or "", ".gemini", "config", "hooks.json"),
   },
   providers = {
     codex = { cmd = { "codex" }, icon = "󰧑", label = "Codex" },
     copilot = { cmd = { "copilot" }, icon = "", label = "Copilot" },
+    claude = { cmd = { "claude" }, icon = "󰚩", label = "Claude" },
     agy = { cmd = { "agy" }, icon = "󱚥", label = "agy" },
     shell = { cmd = nil, icon = "", label = "Shell" },
   },
@@ -183,7 +186,7 @@ require("womni").setup({
 | Command | Action |
 | --- | --- |
 | `:Womni` | Open or focus the global sidebar |
-| `:WomniStart <provider> [cwd]` | Start `codex`, `copilot`, `agy`, or `shell` in the active Space |
+| `:WomniStart <provider> [cwd]` | Start `codex`, `copilot`, `claude`, `agy`, or `shell` in the active Space |
 | `:WomniToggleView` | Switch sidebar between combined **Spaces** and full-height **Agents** views |
 | `:WomniMenu` | Open the floating popup menu (also `<M-a>`) |
 | `:WomniNextInput` | Jump to the oldest `Needs you` agent across all Spaces |

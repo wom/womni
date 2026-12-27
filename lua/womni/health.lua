@@ -119,7 +119,7 @@ function M.check()
   end
 
   -- 6. CLI binaries
-  for _, name in ipairs({ "codex", "copilot", "agy" }) do
+  for _, name in ipairs({ "codex", "copilot", "claude", "agy" }) do
     local pcfg = opts.providers[name]
     local bin = (pcfg and pcfg.cmd and pcfg.cmd[1]) or name
     if util.is_executable(bin) then
@@ -145,7 +145,7 @@ function M.check()
 
   -- 8. Hook registration
   local hstatus = hooks.check_hooks()
-  for _, name in ipairs({ "codex", "copilot", "agy" }) do
+  for _, name in ipairs({ "codex", "copilot", "claude", "agy" }) do
     local info = hstatus[name]
     if info and info.installed then
       health.ok(name .. " hooks registered: " .. info.path)

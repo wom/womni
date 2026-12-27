@@ -30,6 +30,18 @@ local COPILOT_EVENTS = {
   "SessionEnd",
 }
 
+local CLAUDE_EVENTS = {
+  "SessionStart",
+  "UserPromptSubmit",
+  "PreToolUse",
+  "PermissionRequest",
+  "PostToolUse",
+  "PostToolUseFailure",
+  "Notification",
+  "Stop",
+  "SessionEnd",
+}
+
 local AGY_EVENTS = {
   { event = "SessionStart", grouped = false },
   { event = "PreInvocation", grouped = false },
@@ -199,6 +211,35 @@ function M.setup_copilot(path)
   return util.atomic_write_json(resolve_write_target(target), existing)
 end
 
+function M.setup_claude(path)
+  local target = path or config.get().hooks.claude_path
+  local existing = {}
+  if util.file_exists(target) then
+    local parsed, rerr = util.read_json(target)
+    if not is_json_object(parsed) then
+      return false, "refusing to overwrite unreadable/malformed claude hooks: " .. tostring(rerr or "expected JSON object")
+    end
+    existing = parsed
+  end
+  if not is_json_object(existing.hooks) then
+    existing.hooks = {}
+  end
+  for _, ev in ipairs(CLAUDE_EVENTS) do
+    local entries = filter_non_womni(existing.hooks[ev])
+    table.insert(entries, {
+      matcher = "",
+      hooks = {
+        {
+          type = "command",
+          command = reporter_cmd("claude", ev),
+        },
+      },
+    })
+    existing.hooks[ev] = entries
+  end
+  return util.atomic_write_json(resolve_write_target(target), existing)
+end
+
 function M.setup_agy(path)
   local target = path or config.get().hooks.agy_path
   local existing = {}
@@ -238,6 +279,8 @@ function M.setup_all(opts)
   results.codex = { ok = ok1, err = e1, path = opts.codex_path or h.codex_path }
   local ok2, e2 = M.setup_copilot(opts.copilot_path or h.copilot_path)
   results.copilot = { ok = ok2, err = e2, path = opts.copilot_path or h.copilot_path }
+  local ok_cl, e_cl = M.setup_claude(opts.claude_path or h.claude_path)
+  results.claude = { ok = ok_cl, err = e_cl, path = opts.claude_path or h.claude_path }
   local ok3, e3 = M.setup_agy(opts.agy_path or h.agy_path)
   results.agy = { ok = ok3, err = e3, path = opts.agy_path or h.agy_path }
   return results
@@ -281,6 +324,19 @@ local function has_womni_in_copilot(path)
   return true
 end
 
+local function has_womni_in_claude(path)
+  local data = util.read_json(path)
+  if type(data) ~= "table" or type(data.hooks) ~= "table" then
+    return false
+  end
+  for _, ev in ipairs(CLAUDE_EVENTS) do
+    if not list_has_womni(data.hooks[ev]) then
+      return false
+    end
+  end
+  return true
+end
+
 local function has_womni_in_agy(path)
   local data = util.read_json(path)
   if type(data) ~= "table" or type(data.womni) ~= "table" then
@@ -299,6 +355,7 @@ function M.check_hooks()
   return {
     codex = { path = h.codex_path, installed = has_womni_in_codex(h.codex_path) },
     copilot = { path = h.copilot_path, installed = has_womni_in_copilot(h.copilot_path) },
+    claude = { path = h.claude_path, installed = has_womni_in_claude(h.claude_path) },
     agy = { path = h.agy_path, installed = has_womni_in_agy(h.agy_path) },
   }
 end
@@ -307,7 +364,7 @@ function M.outdated_installed()
   local opts = config.get()
   local status = M.check_hooks()
   local missing = {}
-  for _, name in ipairs({ "codex", "copilot", "agy" }) do
+  for _, name in ipairs({ "codex", "copilot", "claude", "agy" }) do
     local pcfg = opts.providers and opts.providers[name]
     local bin = (pcfg and pcfg.cmd and pcfg.cmd[1]) or name
     if util.is_executable(bin) and (not status[name] or not status[name].installed) then
@@ -324,6 +381,8 @@ function M.is_provider_installed(provider)
     return has_womni_in_codex(h.codex_path)
   elseif provider == "copilot" then
     return has_womni_in_copilot(h.copilot_path)
+  elseif provider == "claude" then
+    return has_womni_in_claude(h.claude_path)
   elseif provider == "agy" then
     return has_womni_in_agy(h.agy_path)
   end

@@ -905,4 +905,110 @@ H.test("wave 2 providers & runtime: codex parallel perms, shell revert/mismatch,
   H.assert_eq(picked and picked.id, s_cx.id, "triage skips attached_elsewhere session")
 end)
 
+H.test("Claude Code: womni-report subagent guards, lifecycle, shell promotion, and settings.json hooks", function()
+  local env_cl = H.new_temp_env()
+  H.setup_fresh_womni(env_cl)
+  local providers = require("womni.providers")
+  local sp = spaces.create_space("claude-sp", env_cl.space_a)
+
+  -- 1. womni-report records Claude fields and filters subagents
+  local run_id = "r_claude_rep"
+  local rep_env = { WOMNI_RUN_ID = run_id, WOMNI_JOURNAL_DIR = env_cl.journal_dir }
+  local r_ok = run_reporter({ "--provider", "claude", "--event", "PreToolUse" }, vim.json.encode({
+    session_id = "cl-sess-1",
+    tool_use_id = "toolu_123",
+    tool_name = "Bash",
+    notification_type = "permission_prompt",
+    transcript_path = "/tmp/claude/main.jsonl",
+  }), rep_env)
+  H.assert_eq(r_ok.code, 0, "claude reporter exit 0")
+  H.assert_eq(vim.trim(r_ok.stdout), "{}", "claude reporter prints {}")
+
+  -- Subagent via agent_id must be filtered
+  run_reporter({ "--provider", "claude", "--event", "Stop" }, vim.json.encode({
+    session_id = "cl-sess-1",
+    agent_id = "sub-agent-9",
+    transcript_path = "/tmp/claude/main.jsonl",
+  }), rep_env)
+  -- Subagent via transcript_path containing /subagents/ must be filtered
+  run_reporter({ "--provider", "claude", "--event", "Stop" }, vim.json.encode({
+    session_id = "cl-sess-1",
+    transcript_path = "/tmp/claude/projects/x/subagents/agent-1.jsonl",
+  }), rep_env)
+
+  local jlines = vim.split(util.read_file(vim.fs.joinpath(env_cl.journal_dir, run_id .. ".jsonl")) or "", "\n", { trimempty = true })
+  H.assert_eq(#jlines, 1, "both Claude subagent events filtered")
+  local rec = vim.json.decode(jlines[1])
+  H.assert_eq(rec.provider, "claude", "provider recorded")
+  H.assert_eq(rec.native_id, "cl-sess-1", "session_id -> native_id")
+  H.assert_eq(rec.request_id, "toolu_123", "tool_use_id -> request_id")
+  H.assert_eq(rec.tool_name, "Bash", "tool_name recorded")
+  H.assert_eq(rec.notification_type, "permission_prompt", "notification_type recorded")
+
+  -- 2. Lifecycle transitions + parallel PermissionRequest handling
+  status.set_ui_focused(false)
+  local s_cl = terminal.start_session({ space = sp, provider = "claude" })
+  H.assert_eq(s_cl.status, "initial", "fresh Claude starts in initial")
+  providers.apply_event(s_cl, { event = "SessionStart", run_id = s_cl.run_id, native_id = "cl-1", ts = 10 })
+  H.assert_eq(s_cl.status, "idle", "SessionStart -> idle")
+  H.assert_eq(s_cl.native_id, "cl-1", "native_id captured")
+  providers.apply_event(s_cl, { event = "UserPromptSubmit", run_id = s_cl.run_id, ts = 11 })
+  H.assert_eq(s_cl.status, "working", "UserPromptSubmit -> working")
+  providers.apply_event(s_cl, { event = "PermissionRequest", run_id = s_cl.run_id, request_id = "p1", tool_name = "Edit", ts = 12 })
+  H.assert_eq(s_cl.status, "needs_you", "PermissionRequest -> needs_you")
+  H.assert_eq(s_cl.needs_you_reason, "approve Edit", "tool reason captured")
+  providers.apply_event(s_cl, { event = "PermissionRequest", run_id = s_cl.run_id, request_id = "p2", tool_name = "Bash", ts = 13 })
+  providers.apply_event(s_cl, { event = "PostToolUseFailure", run_id = s_cl.run_id, request_id = "p1", ts = 14 })
+  H.assert_eq(s_cl.status, "needs_you", "stays needs_you while p2 pending")
+  providers.apply_event(s_cl, { event = "PostToolUse", run_id = s_cl.run_id, request_id = "p2", ts = 15 })
+  H.assert_eq(s_cl.status, "working", "moves to working once all pending cleared")
+  providers.apply_event(s_cl, { event = "Notification", run_id = s_cl.run_id, notification_type = "elicitation_dialog", ts = 16 })
+  H.assert_eq(s_cl.status, "needs_you", "elicitation_dialog -> needs_you")
+  H.assert_eq(s_cl.needs_you_reason, "input needed", "elicitation reason captured")
+  providers.apply_event(s_cl, { event = "Stop", run_id = s_cl.run_id, ts = 17 })
+  H.assert_eq(s_cl.status, "done", "Stop -> done")
+  providers.apply_event(s_cl, { event = "Notification", run_id = s_cl.run_id, notification_type = "idle_prompt", ts = 18 })
+  H.assert_eq(s_cl.status, "done", "idle_prompt ignored")
+  providers.apply_event(s_cl, { event = "SessionEnd", run_id = s_cl.run_id, ts = 19 })
+  H.assert_eq(s_cl.status, "idle", "SessionEnd -> idle")
+
+  -- 3. Shell-hosted Claude auto-promotion and revert on SessionEnd
+  local s_sh = terminal.start_session({ space = sp, provider = "shell" })
+  providers.apply_event(s_sh, { provider = "claude", event = "UserPromptSubmit", run_id = s_sh.run_id, ts = 20 })
+  H.assert_eq(s_sh.active_provider, "claude", "shell promoted to claude")
+  H.assert_eq(s_sh.status, "working", "shell-hosted claude working")
+  providers.apply_event(s_sh, { provider = "claude", event = "SessionEnd", run_id = s_sh.run_id, ts = 21 })
+  H.assert_eq(s_sh.active_provider, nil, "shell reverted after claude SessionEnd")
+  H.assert_eq(s_sh.status, "idle", "shell back to idle")
+  status.set_ui_focused(true)
+
+  -- 4. hooks.setup_claude preserves settings.json keys & user hooks, is idempotent, refuses malformed JSON
+  local cpath = env_cl.claude_hooks
+  util.atomic_write_json(cpath, {
+    model = "claude-sonnet-4-6",
+    permissions = { allow = { "Bash(git:*)" } },
+    hooks = {
+      Stop = {
+        { matcher = "", hooks = { { type = "command", command = "echo user-hook" } } },
+      },
+    },
+  })
+  local ok1, err1 = hooks.setup_claude(cpath)
+  H.assert_true(ok1, err1)
+  local ok2, err2 = hooks.setup_claude(cpath)
+  H.assert_true(ok2, err2)
+  H.assert_true(hooks.is_provider_installed("claude"), "claude hooks reported installed")
+  local parsed = util.read_json(cpath)
+  H.assert_eq(parsed.model, "claude-sonnet-4-6", "model setting preserved")
+  H.assert_eq(parsed.permissions.allow[1], "Bash(git:*)", "permissions preserved")
+  H.assert_eq(#parsed.hooks.Stop, 2, "user hook preserved and womni hook idempotent")
+  H.assert_eq(parsed.hooks.Stop[1].hooks[1].command, "echo user-hook", "user Stop hook intact")
+
+  local bad_path = vim.fs.joinpath(env_cl.hooks_dir, "bad_claude_settings.json")
+  util.atomic_write_file(bad_path, "{broken json")
+  local ok_bad = hooks.setup_claude(bad_path)
+  H.assert_false(ok_bad, "refuses malformed claude settings.json")
+  H.assert_eq(util.read_file(bad_path), "{broken json", "malformed file untouched")
+end)
+
 H.summary("test_status_triage")

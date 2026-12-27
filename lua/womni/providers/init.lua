@@ -1,6 +1,7 @@
 local config = require("womni.config")
 local codex = require("womni.providers.codex")
 local copilot = require("womni.providers.copilot")
+local claude = require("womni.providers.claude")
 local agy = require("womni.providers.agy")
 local shell = require("womni.providers.shell")
 local generic = require("womni.providers.generic")
@@ -10,6 +11,7 @@ local M = {}
 local ADAPTERS = {
   codex = codex,
   copilot = copilot,
+  claude = claude,
   agy = agy,
   shell = shell,
   generic = generic,

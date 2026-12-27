@@ -93,6 +93,10 @@ H.test("exact-ID resume commands for two conversations in same directory + agy",
   H.assert_true(ok3)
   local cmd_agy = ctx.mock_server.sessions[s_agy.tmux_session].cmd
   H.assert_eq(table.concat(cmd_agy, " "), "agy --resume agy-conv-C", "exact agy resume")
+
+  local providers = require("womni.providers")
+  local claude_rcmd = providers.resume_cmd("claude", "claude-conv-1")
+  H.assert_eq(table.concat(claude_rcmd, " "), "claude --resume claude-conv-1", "exact claude resume")
 end)
 
 H.test("moved directory keeps saved row and displays error", function()

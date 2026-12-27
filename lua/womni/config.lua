@@ -15,11 +15,20 @@ local function copilot_home_dir()
   return vim.fs.joinpath(home_dir(), ".copilot")
 end
 
+local function claude_config_dir()
+  local env_dir = vim.env.CLAUDE_CONFIG_DIR
+  if type(env_dir) == "string" and env_dir ~= "" then
+    return vim.fs.normalize(env_dir)
+  end
+  return vim.fs.joinpath(home_dir(), ".claude")
+end
+
 local function default_hooks()
   local home = home_dir()
   return {
     codex_path = vim.fs.joinpath(home, ".codex", "hooks.json"),
     copilot_path = vim.fs.joinpath(copilot_home_dir(), "hooks", "womni.json"),
+    claude_path = vim.fs.joinpath(claude_config_dir(), "settings.json"),
     agy_path = vim.fs.joinpath(home, ".gemini", "config", "hooks.json"),
   }
 end
@@ -53,6 +62,7 @@ function M.defaults()
     providers = {
       codex = { cmd = { "codex" }, icon = "󰧑", label = "Codex" },
       copilot = { cmd = { "copilot" }, icon = "", label = "Copilot" },
+      claude = { cmd = { "claude" }, icon = "󰚩", label = "Claude" },
       agy = { cmd = { "agy" }, icon = "󱚥", label = "agy" },
       shell = { cmd = nil, icon = "", label = "Shell" },
     },
@@ -87,6 +97,7 @@ local function resolve_paths(opts)
   if type(opts.hooks) == "table" then
     opts.hooks.codex_path = normalize_opt_path(opts.hooks.codex_path)
     opts.hooks.copilot_path = normalize_opt_path(opts.hooks.copilot_path)
+    opts.hooks.claude_path = normalize_opt_path(opts.hooks.claude_path)
     opts.hooks.agy_path = normalize_opt_path(opts.hooks.agy_path)
   end
   if type(opts.reporter_path) == "string" and opts.reporter_path ~= "" then

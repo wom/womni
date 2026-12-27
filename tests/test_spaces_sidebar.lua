@@ -293,6 +293,7 @@ H.test("sidebar [+] buttons create Space and open new-session picker", function(
   local picker_txt = table.concat(vim.api.nvim_buf_get_lines(picker_buf, 0, -1, false), "\n")
   H.assert_contains(picker_txt, "[c] Start Codex")
   H.assert_contains(picker_txt, "[p] Start Copilot")
+  H.assert_contains(picker_txt, "[l] Start Claude")
   H.assert_contains(picker_txt, "[a] Start agy")
   H.assert_contains(picker_txt, "[t] Start Shell")
   H.assert_eq(sp2.collapsed, orig_collapsed, "per-Space [+] did not fold Space")

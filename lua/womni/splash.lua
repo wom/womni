@@ -123,6 +123,9 @@ local function setup_keymaps(buf)
   map("p", function()
     if callbacks.start_provider then callbacks.start_provider("copilot") end
   end, "Start Copilot")
+  map("l", function()
+    if callbacks.start_provider then callbacks.start_provider("claude") end
+  end, "Start Claude")
   map("a", function()
     if callbacks.start_provider then callbacks.start_provider("agy") end
   end, "Start agy")
@@ -316,7 +319,7 @@ local function build_blocks(sp, opts)
   end
 
   table.insert(blocks, { text = "", kind = "blank" })
-  table.insert(blocks, { text = "[c] Codex   [p] Copilot   [a] agy", kind = "keys" })
+  table.insert(blocks, { text = "[c] Codex   [p] Copilot   [l] Claude   [a] agy", kind = "keys" })
   table.insert(blocks, { text = "[t] Shell   [n] Next input   [r] Review", kind = "keys" })
   table.insert(blocks, { text = string.format("[g] Goto   [N] New space   [m] Menu (%s)", menu_key), kind = "keys" })
   if opts.is_popup then
@@ -487,6 +490,7 @@ function M.open_popup(opts)
   end
   bind_action("c", function() if callbacks.start_provider then callbacks.start_provider("codex") end end, "Start Codex")
   bind_action("p", function() if callbacks.start_provider then callbacks.start_provider("copilot") end end, "Start Copilot")
+  bind_action("l", function() if callbacks.start_provider then callbacks.start_provider("claude") end end, "Start Claude")
   bind_action("a", function() if callbacks.start_provider then callbacks.start_provider("agy") end end, "Start agy")
   bind_action("t", function() if callbacks.start_provider then callbacks.start_provider("shell") end end, "Start Shell")
   bind_action("n", function() if callbacks.next_input then callbacks.next_input() end end, "Next agent needing input")

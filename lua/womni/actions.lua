@@ -207,7 +207,7 @@ function M.start_provider(provider, cwd, opts)
       return nil, err
     end
   end
-  if (provider == "codex" or provider == "copilot" or provider == "agy")
+  if (provider == "codex" or provider == "copilot" or provider == "claude" or provider == "agy")
     and not warned_hook_providers[provider]
     and not hooks.is_provider_installed(provider)
   then

@@ -125,7 +125,7 @@ local function register_commands()
       if on_second_arg then
         return vim.fn.getcompletion(arglead, "dir")
       end
-      local candidates = { "codex", "copilot", "agy", "shell" }
+      local candidates = { "codex", "copilot", "claude", "agy", "shell" }
       return vim.tbl_filter(function(c)
         return vim.startswith(c, arglead)
       end, candidates)
@@ -192,7 +192,7 @@ local function register_commands()
 
   vim.api.nvim_create_user_command("WomniSetupHooks", function()
     actions.setup_hooks()
-  end, { desc = "Idempotently install womni hook entries for Codex, Copilot, and agy" })
+  end, { desc = "Idempotently install womni hook entries for Codex, Copilot, Claude Code, and agy" })
 
   vim.api.nvim_create_user_command("WomniSpace", function(opts)
     activated = true
