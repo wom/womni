@@ -1061,7 +1061,7 @@ H.test("sidebar defaults to Spaces, persists view over default_view, toggles via
   H.assert_true(hdr.switch_cols ~= nil, "Spaces header exposes switch_cols")
   H.assert_true(sidebar.has_clickable_row(hdr_row, hdr.switch_cols[1]), "header view toggle is clickable")
 
-  -- Clicking brand row opens main menu; right-side shows <M-a> when quiet
+  -- Clicking brand row opens main menu; right-side shows only « when quiet (no <M-a> clutter)
   local ns = vim.api.nvim_create_namespace("womni_sidebar")
   local function first_virt_text(row0)
     local ems = vim.api.nvim_buf_get_extmarks(buf, ns, { row0, 0 }, { row0, -1 }, { details = true })
@@ -1073,7 +1073,7 @@ H.test("sidebar defaults to Spaces, persists view over default_view, toggles via
     return nil
   end
   local brand_vt = first_virt_text(0)
-  H.assert_true(brand_vt ~= nil and brand_vt[1] == "<M-a>", "brand row shows <M-a> hint when quiet")
+  H.assert_true(brand_vt ~= nil and brand_vt[1] == "«", "brand row shows only « when quiet")
   H.assert_true(sidebar.has_clickable_row(1), "brand row is clickable")
   H.assert_true(sidebar.activate_line(sb_win, 1), "clicked brand row")
   H.assert_true(menu.is_open(), "brand row opened main menu")
@@ -1313,7 +1313,14 @@ H.test("crushed sidebar auto-recovers saved width on resize and after closing te
   local expected = math.min(36, math.max(12, vim.o.columns - 15))
   H.assert_eq(vim.api.nvim_win_get_width(sb_win), expected, "initial sidebar width matches saved width")
 
-  -- 1. Crushing sidebar to 1 column and firing on_win_resized restores width without clobbering saved width
+  -- 1. Intentional user resize (>= 16) updates store.state.sidebar_width
+  vim.api.nvim_win_set_width(sb_win, 42)
+  sidebar.on_win_resized()
+  H.assert_eq(store.state.sidebar_width, 42, "intentional resize updates saved width")
+  store.state.sidebar_width = 36
+  vim.api.nvim_win_set_width(sb_win, expected)
+
+  -- 2. Crushing sidebar to 1 column and firing on_win_resized restores width without clobbering saved width
   vim.api.nvim_win_set_width(sb_win, 1)
   H.assert_eq(vim.api.nvim_win_get_width(sb_win), 1, "sidebar crushed to 1 col")
   sidebar.on_win_resized()
@@ -1321,7 +1328,7 @@ H.test("crushed sidebar auto-recovers saved width on resize and after closing te
   H.assert_eq(store.state.sidebar_width, 36, "saved sidebar_width not overwritten by crushed width")
   H.assert_true(vim.wo[sb_win][0].winfixwidth, "winfixwidth re-asserted")
 
-  -- 2. Opening a temporary split (e.g. git commit), crushing sidebar, and closing split restores width
+  -- 3. Opening a temporary split (e.g. git commit), crushing sidebar, and closing split restores width
   local main_win = spaces.main_windows(sp.tabpage)[1]
   vim.api.nvim_set_current_win(main_win)
   vim.cmd("rightbelow vsplit")
@@ -1331,11 +1338,129 @@ H.test("crushed sidebar auto-recovers saved width on resize and after closing te
   H.assert_true(vim.wait(500, function()
     return vim.api.nvim_win_is_valid(sb_win) and vim.api.nvim_win_get_width(sb_win) == expected
   end, 10), "WinClosed scheduled recovery restored sidebar width")
+  sidebar.close()
+end)
 
-  -- 3. Intentional user resize (>= 16) still updates store.state.sidebar_width
-  vim.api.nvim_win_set_width(sb_win, 42)
+H.test("compact 4-column icon rail toggles via brand «/», shows Spaces+Agents+alert pill, recovers width, and persists", function()
+  local womni = require("womni")
+  local env_cr = H.new_temp_env()
+  H.setup_fresh_womni(env_cr)
+  local sp1 = spaces.create_space("alpha", env_cr.space_a)
+  local sp2 = spaces.create_space("beta", env_cr.space_b)
+  local s_need = terminal.start_session({ space = sp1, provider = "agy" })
+  local s_idle = terminal.start_session({ space = sp2, provider = "claude" })
+  s_need.status = "needs_you"
+  s_need.needs_you_since = 1700000001
+  s_idle.status = "idle"
+  store.state.sidebar_width = 36
+  store.state.sidebar_compact = false
+  spaces.switch_space(sp2.id)
+  sidebar.open()
+  sidebar.render()
+
+  local sb_win = sidebar.find_win_in_tab(sp2.tabpage)
+  local buf = sidebar.get_bufnr()
+  local brand_meta = sidebar.row_meta_snapshot()[1]
+  H.assert_true(brand_meta.kind == "brand" and brand_meta.compact_cols ~= nil, "brand exposes compact_cols")
+
+  -- Clicking col 1 on expanded brand bar still opens main menu
+  H.assert_true(sidebar.activate_line(sb_win, 1, 1), "clicked expanded brand col 1")
+  H.assert_true(menu.is_open(), "col 1 opened main menu")
+  menu.close()
+
+  -- Clicking « on brand bar minifies to 4-column compact rail
+  H.assert_true(sidebar.activate_line(sb_win, 1, brand_meta.compact_cols[1]), "clicked « to minify")
+  H.assert_true(store.state.sidebar_compact == true, "sidebar_compact enabled")
+  H.assert_eq(vim.api.nvim_win_get_width(sb_win), 4, "compact rail width is 4")
+
+  local lines = vim.api.nvim_buf_get_lines(buf, 0, -1, false)
+  local snap = sidebar.row_meta_snapshot()
+  H.assert_eq(lines[1], "◈ »", "expand toggle » pinned at top row matching «")
+  H.assert_eq(snap[1].kind, "compact_toggle", "row 1 is compact_toggle")
+  H.assert_eq(snap[2].kind, "divider", "row 2 is top divider")
+  H.assert_eq(lines[3], "1 !", "Space 1 shows number and needs_you glyph")
+  H.assert_eq(lines[4], "2 ○", "Space 2 shows number and idle glyph")
+
+  local alert_row, agent_row
+  for idx, m in ipairs(snap) do
+    if m.kind == "compact_alert" then alert_row = idx end
+    if m.kind == "session" and m.id == s_need.id then agent_row = idx end
+  end
+  H.assert_true(alert_row ~= nil and lines[alert_row] == "!1", "compact alert pill shows !1")
+  H.assert_true(agent_row ~= nil and lines[agent_row]:find("!", 1, true) ~= nil, "agent row shows needs_you glyph")
+
+  -- Clicking compact Space 1 row switches Spaces even on col 1
+  H.assert_true(sidebar.activate_line(sb_win, 3, 1), "clicked compact Space 1")
+  H.assert_eq(store.state.active_space_id, sp1.id, "switched to Space 1")
+
+  -- Clicking !1 alert pill jumps to needs_you session via next_input
+  spaces.switch_space(sp2.id)
+  sidebar.render()
+  local cur_alert_row
+  for idx, m in ipairs(sidebar.row_meta_snapshot()) do
+    if m.kind == "compact_alert" then cur_alert_row = idx end
+  end
+  H.assert_true(sidebar.activate_line(sidebar.find_win_in_tab(sp2.tabpage), cur_alert_row), "clicked !1 alert pill")
+  H.assert_eq(store.state.active_space_id, sp1.id, "!1 alert pill jumped to Space 1 needing input")
+
+  -- Clicking agent row opens that session
+  local active_sb = sidebar.find_win_in_tab(sp1.tabpage)
+  local ag_row
+  for idx, m in ipairs(sidebar.row_meta_snapshot()) do
+    if m.kind == "session" and m.id == s_idle.id then ag_row = idx end
+  end
+  H.assert_true(ag_row ~= nil and sidebar.activate_line(active_sb, ag_row), "clicked compact agent row")
+  H.assert_eq(store.state.active_space_id, sp2.id, "compact agent row switched to owning Space")
+
+  -- Crushing compact rail to 1 col recovers back to 4 cols
+  active_sb = sidebar.find_win_in_tab(sp2.tabpage)
+  vim.api.nvim_win_set_width(active_sb, 1)
   sidebar.on_win_resized()
-  H.assert_eq(store.state.sidebar_width, 42, "intentional resize updates saved width")
+  H.assert_eq(vim.api.nvim_win_get_width(active_sb), 4, "crushed compact rail recovered to 4 cols")
+  H.assert_true(store.state.sidebar_compact == true, "still in compact mode after recovery")
+
+  -- Persistence across save / reload
+  H.assert_true(store.save())
+  store.reset()
+  womni.setup({ state_dir = env_cr.state_dir })
+  H.assert_true(store.state.sidebar_compact == true, "sidebar_compact persisted across reload")
+  H.assert_eq(store.state.sidebar_width, 36, "expanded sidebar_width preserved separately")
+
+  -- Re-open in compact mode and expand back via top » button
+  sidebar.open()
+  active_sb = sidebar.find_win_in_tab(vim.api.nvim_get_current_tabpage())
+  H.assert_eq(vim.api.nvim_win_get_width(active_sb), 4, "reopened directly in 4-col compact rail")
+  H.assert_eq(sidebar.row_meta_snapshot()[1].kind, "compact_toggle", "top row is compact_toggle after reload")
+  H.assert_true(sidebar.activate_line(active_sb, 1), "clicked top » to expand")
+  H.assert_false(store.state.sidebar_compact, "sidebar_compact disabled")
+  local expected_full = math.min(36, math.max(12, vim.o.columns - 15))
+  H.assert_eq(vim.api.nvim_win_get_width(active_sb), expected_full, "expanded back to saved full width")
+
+  -- Simulated mini.animate intermediate frames must NOT abort compact mode or clobber sidebar_width
+  local orig_ma = vim.g.minianimate_disable
+  vim.g.minianimate_disable = nil
+  sidebar.toggle_compact()
+  H.assert_true(store.state.sidebar_compact == true, "re-entered compact mode")
+  H.assert_true(vim.g.minianimate_disable == true, "mini.animate suppressed during programmatic compact resize")
+  vim.api.nvim_win_set_width(active_sb, 16)
+  sidebar.on_win_resized()
+  H.assert_true(store.state.sidebar_compact == true, "intermediate w=16 frame did not cancel compact mode")
+  H.assert_eq(store.state.sidebar_width, 36, "intermediate w=16 frame did not overwrite sidebar_width")
+  vim.api.nvim_win_set_width(active_sb, 24)
+  sidebar.on_win_resized()
+  H.assert_true(store.state.sidebar_compact == true, "intermediate w=24 frame did not cancel compact mode")
+  H.assert_eq(store.state.sidebar_width, 36, "intermediate w=24 frame did not overwrite sidebar_width")
+  H.assert_true(vim.wait(300, function() return vim.g.minianimate_disable == nil end, 15), "mini.animate_disable restored to nil")
+
+  -- Expanding back ignores intermediate frames and preserves existing minianimate_disable = true
+  vim.g.minianimate_disable = true
+  sidebar.toggle_compact()
+  H.assert_false(store.state.sidebar_compact, "expanded back from compact mode")
+  vim.api.nvim_win_set_width(active_sb, 16)
+  sidebar.on_win_resized()
+  H.assert_eq(store.state.sidebar_width, 36, "expand intermediate w=16 frame did not overwrite sidebar_width")
+  H.assert_true(vim.wait(300, function() return vim.g.minianimate_disable == true end, 15), "prior minianimate_disable=true preserved")
+  vim.g.minianimate_disable = orig_ma
   sidebar.close()
 end)
 

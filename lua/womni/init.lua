@@ -68,6 +68,9 @@ local function wire_callbacks()
     switch_space = function(spid) actions.select_space(spid) end,
     open_review = function(opts) actions.open_review(opts) end,
     toggle_view = function() actions.toggle_view() end,
+    toggle_compact = function() actions.toggle_compact() end,
+    next_input = function() actions.next_input() end,
+    next_done = function() actions.next_done() end,
     open_menu = function() menu.open() end,
     rename_session = function(sid) actions.rename_session(sid) end,
     rename_space = function(spid) actions.rename_space(spid) end,
@@ -136,6 +139,11 @@ local function register_commands()
   vim.api.nvim_create_user_command("WomniToggleView", function()
     actions.toggle_view()
   end, { desc = "Toggle womni sidebar between Agents and Spaces views" })
+
+  vim.api.nvim_create_user_command("WomniCompact", function()
+    activated = true
+    actions.toggle_compact()
+  end, { desc = "Toggle compact 4-column womni sidebar icon rail" })
 
   vim.api.nvim_create_user_command("WomniMenu", function()
     activated = true

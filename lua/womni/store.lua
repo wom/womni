@@ -17,6 +17,7 @@ local function empty_state()
     active_space_id = nil,
     sidebar_view = opts.default_view or "spaces",
     sidebar_width = opts.sidebar_width or 36,
+    sidebar_compact = false,
     collapsed_groups = {},
     unmatched_collapsed = false,
     agents_section_collapsed = false,
@@ -140,6 +141,7 @@ function M.serialize()
     active_space_id = M.state.active_space_id,
     sidebar_view = M.state.sidebar_view,
     sidebar_width = M.state.sidebar_width,
+    sidebar_compact = M.state.sidebar_compact == true,
     collapsed_groups = M.state.collapsed_groups,
     unmatched_collapsed = M.state.unmatched_collapsed == true,
     agents_section_collapsed = M.state.agents_section_collapsed == true,
@@ -363,6 +365,13 @@ function M.save(path, opts)
         next_agents_section_collapsed = disk.agents_section_collapsed == true
       end
 
+      local next_sidebar_compact
+      if baseline ~= nil and cur_ser.sidebar_compact ~= base.sidebar_compact then
+        next_sidebar_compact = cur_ser.sidebar_compact == true
+      else
+        next_sidebar_compact = disk.sidebar_compact == true
+      end
+
       merged = {
         version = SCHEMA_VERSION,
         spaces = out_spaces,
@@ -372,6 +381,7 @@ function M.save(path, opts)
           and cur_ser.sidebar_view or (disk.sidebar_view or cur_ser.sidebar_view),
         sidebar_width = (baseline ~= nil and not vim.deep_equal(cur_ser.sidebar_width, base.sidebar_width))
           and cur_ser.sidebar_width or (disk.sidebar_width or cur_ser.sidebar_width),
+        sidebar_compact = next_sidebar_compact,
         collapsed_groups = merge_fields(disk.collapsed_groups, base.collapsed_groups, cur_ser.collapsed_groups),
         unmatched_collapsed = next_unmatched_collapsed,
         agents_section_collapsed = next_agents_section_collapsed,
@@ -578,6 +588,10 @@ function M.refresh(path)
     M.state.sidebar_width = disk.sidebar_width
     changed = true
   end
+  if cur_ser.sidebar_compact == (baseline.sidebar_compact == true) and (disk.sidebar_compact == true) ~= (baseline.sidebar_compact == true) then
+    M.state.sidebar_compact = disk.sidebar_compact == true
+    changed = true
+  end
   if cur_ser.unmatched_collapsed == (baseline.unmatched_collapsed == true) and (disk.unmatched_collapsed == true) ~= (baseline.unmatched_collapsed == true) then
     M.state.unmatched_collapsed = disk.unmatched_collapsed == true
     changed = true
@@ -731,6 +745,9 @@ function M.load(path)
   end
   if type(data.sidebar_width) == "number" and data.sidebar_width >= 16 then
     fresh.sidebar_width = data.sidebar_width
+  end
+  if type(data.sidebar_compact) == "boolean" then
+    fresh.sidebar_compact = data.sidebar_compact
   end
   if type(data.collapsed_groups) == "table" then
     fresh.collapsed_groups = data.collapsed_groups

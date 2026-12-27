@@ -22,7 +22,72 @@ local last_rendered_width = nil
 local last_rendered_height = nil
 local sync_guard = false
 local closing_guard = false
+local programmatic_resize_until = 0
+local mini_anim_restore_timer = nil
+local mini_anim_prev = nil
+local mini_anim_saved = false
 local callbacks = {}
+
+local function stop_mini_anim_timer()
+  if mini_anim_restore_timer then
+    local t = mini_anim_restore_timer
+    mini_anim_restore_timer = nil
+    pcall(function()
+      t:stop()
+      t:close()
+    end)
+  end
+  if mini_anim_saved then
+    vim.g.minianimate_disable = mini_anim_prev
+    mini_anim_prev = nil
+    mini_anim_saved = false
+  end
+end
+
+local function set_win_widths_quietly(wins, width)
+  programmatic_resize_until = vim.uv.hrtime() + 350000000
+  if not mini_anim_saved then
+    mini_anim_prev = vim.g.minianimate_disable
+    mini_anim_saved = true
+  end
+  vim.g.minianimate_disable = true
+  if mini_anim_restore_timer then
+    local old = mini_anim_restore_timer
+    mini_anim_restore_timer = nil
+    pcall(function()
+      old:stop()
+      old:close()
+    end)
+  end
+  local prev_guard = sync_guard
+  sync_guard = true
+  for _, win in ipairs(wins or {}) do
+    if win and vim.api.nvim_win_is_valid(win) then
+      pcall(vim.api.nvim_win_set_width, win, width)
+      pcall(function()
+        vim.wo[win][0].winfixwidth = true
+      end)
+    end
+  end
+  sync_guard = prev_guard
+  local handle = vim.uv.new_timer()
+  if handle then
+    mini_anim_restore_timer = handle
+    handle:start(60, 0, vim.schedule_wrap(function()
+      if mini_anim_restore_timer == handle then
+        stop_mini_anim_timer()
+      end
+    end))
+  else
+    vim.schedule(function()
+      if mini_anim_saved then
+        vim.g.minianimate_disable = mini_anim_prev
+        mini_anim_prev = nil
+        mini_anim_saved = false
+      end
+    end)
+  end
+end
 
 local function count_non_floating_wins(tab)
   local n = 0
@@ -276,12 +341,68 @@ local function collect_matched_agents()
   return matched_agents
 end
 
+local function compact_width()
+  return math.max(4, tonumber(config.get().compact_width) or 4)
+end
+
+local function target_width()
+  if store.state.sidebar_compact == true then
+    return math.min(compact_width(), math.max(4, vim.o.columns - 15))
+  end
+  local desired = store.state.sidebar_width or config.get().sidebar_width or 36
+  return math.min(desired, math.max(12, vim.o.columns - 15))
+end
+
+function M.desired_width()
+  return target_width()
+end
+
+local function ordered_spaces()
+  local ordered = {}
+  local children_by_parent = {}
+  local space_ids = {}
+  for _, sp in ipairs(store.state.spaces) do
+    space_ids[sp.id] = true
+  end
+  for _, sp in ipairs(store.state.spaces) do
+    if sp.parent_space_id and space_ids[sp.parent_space_id] and sp.parent_space_id ~= sp.id then
+      children_by_parent[sp.parent_space_id] = children_by_parent[sp.parent_space_id] or {}
+      table.insert(children_by_parent[sp.parent_space_id], sp)
+    end
+  end
+  local visited = {}
+  local function visit(sp, depth)
+    if visited[sp.id] then
+      return
+    end
+    visited[sp.id] = true
+    table.insert(ordered, { space = sp, is_child = depth > 0, depth = depth })
+    for _, child in ipairs(children_by_parent[sp.id] or {}) do
+      visit(child, depth + 1)
+    end
+  end
+  for _, sp in ipairs(store.state.spaces) do
+    if not (sp.parent_space_id and space_ids[sp.parent_space_id] and sp.parent_space_id ~= sp.id) then
+      visit(sp, 0)
+    end
+  end
+  -- Fallback pass breaks any parent cycles so no Space is ever hidden
+  for _, sp in ipairs(store.state.spaces) do
+    if not visited[sp.id] then
+      visit(sp, 0)
+    end
+  end
+  return ordered
+end
+
 local function append_brand_header(lines, meta, extmarks, highlights, width, matched_agents, unmatched)
   local icons = config.get().icons
   local brand = "◈ womni"
   local line_idx = #lines
+  local show_collapse = width >= 12
+  local compact_cols = show_collapse and { math.max(9, width - 2), width } or nil
   table.insert(lines, brand)
-  table.insert(meta, { kind = "brand", key = "brand:womni" })
+  table.insert(meta, { kind = "brand", key = "brand:womni", compact_cols = compact_cols })
   table.insert(highlights, { line = line_idx, col = 0, end_col = 3, hl = "WomniSplash1" })
   table.insert(highlights, { line = line_idx, col = 4, end_col = 5, hl = "WomniSplash1" })
   table.insert(highlights, { line = line_idx, col = 5, end_col = 6, hl = "WomniSplash2" })
@@ -318,16 +439,21 @@ local function append_brand_header(lines, meta, extmarks, highlights, width, mat
     else
       right_hl = "WomniDone"
     end
-  else
-    right_txt = config.get().menu_key or "<M-a>"
-    right_hl = "WomniDim"
   end
 
-  local avail = width - vim.fn.strdisplaywidth(brand) - 1
-  if avail >= 3 then
+  local avail = width - vim.fn.strdisplaywidth(brand) - 1 - (show_collapse and 2 or 0)
+  local vt = {}
+  local has_badge = right_txt ~= nil and avail >= 3
+  if has_badge then
+    table.insert(vt, { util.truncate_display(right_txt, avail), right_hl })
+  end
+  if show_collapse then
+    table.insert(vt, { has_badge and " «" or "«", "WomniDim" })
+  end
+  if #vt > 0 then
     table.insert(extmarks, {
       line = line_idx,
-      virt_text = { { util.truncate_display(right_txt, avail), right_hl } },
+      virt_text = vt,
       virt_text_pos = "right_align",
     })
   end
@@ -624,40 +750,7 @@ local function build_spaces_lines(width, now_ts, win_height)
     table.insert(meta, { kind = "new_space_action", key = "action:new_space" })
     table.insert(highlights, { line = #lines - 1, col = 0, end_col = #empty, hl = "WomniAction" })
   else
-    local ordered = {}
-    local children_by_parent = {}
-    local space_ids = {}
-    for _, sp in ipairs(store.state.spaces) do
-      space_ids[sp.id] = true
-    end
-    for _, sp in ipairs(store.state.spaces) do
-      if sp.parent_space_id and space_ids[sp.parent_space_id] and sp.parent_space_id ~= sp.id then
-        children_by_parent[sp.parent_space_id] = children_by_parent[sp.parent_space_id] or {}
-        table.insert(children_by_parent[sp.parent_space_id], sp)
-      end
-    end
-    local visited = {}
-    local function visit(sp, depth)
-      if visited[sp.id] then
-        return
-      end
-      visited[sp.id] = true
-      table.insert(ordered, { space = sp, is_child = depth > 0, depth = depth })
-      for _, child in ipairs(children_by_parent[sp.id] or {}) do
-        visit(child, depth + 1)
-      end
-    end
-    for _, sp in ipairs(store.state.spaces) do
-      if not (sp.parent_space_id and space_ids[sp.parent_space_id] and sp.parent_space_id ~= sp.id) then
-        visit(sp, 0)
-      end
-    end
-    -- Fallback pass breaks any parent cycles so no Space is ever hidden
-    for _, sp in ipairs(store.state.spaces) do
-      if not visited[sp.id] then
-        visit(sp, 0)
-      end
-    end
+    local ordered = ordered_spaces()
 
     for _, entry in ipairs(ordered) do
       local sp = entry.space
@@ -848,6 +941,184 @@ local function build_spaces_lines(width, now_ts, win_height)
   return lines, meta, extmarks, highlights
 end
 
+local COMPACT_PRIORITY = {
+  needs_you = 1,
+  working = 2,
+  done = 3,
+  idle = 4,
+  initial = 5,
+  unknown = 6,
+}
+
+local function space_top_status(counts)
+  if counts.needs_you > 0 then
+    return status_glyph("needs_you")
+  elseif counts.working > 0 then
+    last_rendered_working = true
+    return status_glyph("working")
+  elseif counts.done > 0 then
+    return status_glyph("done")
+  elseif counts.idle > 0 then
+    return status_glyph("idle")
+  elseif counts.initial > 0 then
+    return status_glyph("initial")
+  elseif counts.unknown > 0 then
+    return status_glyph("unknown")
+  end
+  local icons = config.get().icons
+  return icons.idle or "○", "WomniDim"
+end
+
+local function build_compact_lines(width, _now_ts, win_height)
+  local icons = config.get().icons
+  local vis = visible_session_map()
+  local lines = {}
+  local meta = {}
+  local extmarks = {}
+  local highlights = {}
+
+  -- Top bar: matches expanded "◈ womni ... «" row so « and » stay in the same spot
+  local top_bar = "◈ »"
+  table.insert(lines, top_bar)
+  table.insert(meta, { kind = "compact_toggle", key = "compact:toggle" })
+  table.insert(highlights, { line = 0, col = 0, end_col = 3, hl = "WomniSplash1" })
+  table.insert(highlights, { line = 0, col = 4, end_col = #top_bar, hl = "WomniDim" })
+
+  local top_div = string.rep("─", math.max(2, width))
+  table.insert(lines, top_div)
+  table.insert(meta, { kind = "divider", key = "divider:compact_top" })
+  table.insert(highlights, { line = 1, col = 0, end_col = #top_div, hl = "WomniDim" })
+
+  -- Top: Spaces (number 1..9 or · + top status glyph)
+  local ordered = ordered_spaces()
+  if #ordered == 0 then
+    local empty = " +"
+    local empty_idx = #lines
+    table.insert(lines, empty)
+    table.insert(meta, { kind = "new_space_action", key = "action:new_space" })
+    table.insert(highlights, { line = empty_idx, col = 0, end_col = #empty, hl = "WomniAction" })
+  else
+    for idx, entry in ipairs(ordered) do
+      local sp = entry.space
+      local num_lbl = (idx <= 9) and tostring(idx) or "·"
+      local counts = M.space_counts(sp.id)
+      local glyph, ghl = space_top_status(counts)
+      local line = string.format("%s %s", num_lbl, glyph)
+      local line_idx = #lines
+      local num_hl = "WomniDim"
+      if counts.needs_you > 0 then
+        num_hl = "WomniNeedsYou"
+      elseif sp.id == store.state.active_space_id then
+        num_hl = "WomniVisible"
+      end
+      table.insert(lines, line)
+      table.insert(meta, { kind = "space", key = "space:" .. sp.id, id = sp.id })
+      table.insert(highlights, { line = line_idx, col = 0, end_col = #num_lbl, hl = num_hl })
+      table.insert(highlights, { line = line_idx, col = #num_lbl + 1, end_col = #line, hl = ghl })
+    end
+  end
+
+  -- Bottom: optional compact alert pill + live agents + pinned expand button
+  local matched_agents = collect_matched_agents()
+  local unmatched = store.state.unmatched or {}
+  local n_needs, n_done = 0, 0
+  for _, sess in ipairs(matched_agents) do
+    if sess.status == "needs_you" then
+      n_needs = n_needs + 1
+    elseif sess.status == "done" then
+      n_done = n_done + 1
+    end
+  end
+  local n_unmatched = #unmatched
+
+  local b_lines = {}
+  local b_meta = {}
+  local b_highlights = {}
+
+  if n_needs > 0 then
+    local txt = string.format("%s%d", icons.needs_you or "!", n_needs)
+    table.insert(b_lines, txt)
+    table.insert(b_meta, { kind = "compact_alert", key = "compact:alert", action = "next_input" })
+    table.insert(b_highlights, { line = #b_lines - 1, col = 0, end_col = #txt, hl = "WomniNeedsYou" })
+  elseif n_unmatched > 0 then
+    local txt = string.format("%s%d", icons.warn or "⚠", n_unmatched)
+    table.insert(b_lines, txt)
+    table.insert(b_meta, { kind = "compact_alert", key = "compact:alert", action = "review" })
+    table.insert(b_highlights, { line = #b_lines - 1, col = 0, end_col = #txt, hl = "WomniUnmatchedWarn" })
+  elseif n_done > 0 then
+    local txt = string.format("%s%d", icons.done or "✓", n_done)
+    table.insert(b_lines, txt)
+    table.insert(b_meta, { kind = "compact_alert", key = "compact:alert", action = "next_done" })
+    table.insert(b_highlights, { line = #b_lines - 1, col = 0, end_col = #txt, hl = "WomniDone" })
+  end
+
+  table.sort(matched_agents, function(a, b)
+    local pa = COMPACT_PRIORITY[a.status or "unknown"] or 6
+    local pb = COMPACT_PRIORITY[b.status or "unknown"] or 6
+    if pa ~= pb then
+      return pa < pb
+    end
+    local ta = a.needs_you_since or a.done_since or a.working_since or a.updated_at or a.created_at or 0
+    local tb = b.needs_you_since or b.done_since or b.working_since or b.updated_at or b.created_at or 0
+    if ta ~= tb then
+      return ta < tb
+    end
+    return a.id < b.id
+  end)
+
+  for _, sess in ipairs(matched_agents) do
+    if sess.status == "working" then
+      last_rendered_working = true
+    end
+    local pmeta = providers.provider_meta(providers.effective_provider(sess))
+    local glyph, ghl = status_glyph(sess.status)
+    local vstate = vis[sess.id]
+    local icon_hl = (vstate == "focused") and "WomniVisible" or ((vstate == "visible") and "WomniHeader" or "WomniDim")
+    local line = string.format("%s %s", pmeta.icon, glyph)
+    local b_idx = #b_lines
+    table.insert(b_lines, line)
+    table.insert(b_meta, { kind = "session", key = "agent_pane:session:" .. sess.id, id = sess.id })
+    table.insert(b_highlights, { line = b_idx, col = 0, end_col = #pmeta.icon, hl = icon_hl })
+    table.insert(b_highlights, { line = b_idx, col = #pmeta.icon + 1, end_col = #line, hl = ghl })
+  end
+
+  local wh = math.max(1, win_height or 24)
+  local top_count = #lines
+  local bottom_count = #b_lines
+  local foot_rows = math.max(1, bottom_count)
+  local target_bottom = math.max(foot_rows, math.min(14, math.floor(wh * 0.35)))
+  local max_no_overflow = math.max(foot_rows, wh - top_count - 2)
+  local bottom_slot = math.min(target_bottom, max_no_overflow)
+  local gap = math.max(1, wh - top_count - 1 - bottom_slot)
+
+  for i = 1, gap do
+    table.insert(lines, "")
+    table.insert(meta, { kind = "spacer", key = "spacer:compact_gap:" .. i })
+  end
+
+  local divider = string.rep("─", math.max(2, width))
+  table.insert(lines, divider)
+  table.insert(meta, { kind = "divider", key = "divider:compact" })
+  table.insert(highlights, { line = #lines - 1, col = 0, end_col = #divider, hl = "WomniDim" })
+
+  local base_offset = #lines
+  for i = 1, #b_lines do
+    table.insert(lines, b_lines[i])
+    table.insert(meta, b_meta[i])
+  end
+  for _, h in ipairs(b_highlights) do
+    table.insert(highlights, { line = h.line + base_offset, col = h.col, end_col = h.end_col, hl = h.hl })
+  end
+
+  local tail = math.max(0, bottom_slot - bottom_count)
+  for i = 1, tail do
+    table.insert(lines, "")
+    table.insert(meta, { kind = "spacer", key = "spacer:compact_tail:" .. i })
+  end
+
+  return lines, meta, extmarks, highlights
+end
+
 function M.has_clickable_row(line, col)
   local item = row_meta[line]
   if not item then
@@ -866,6 +1137,8 @@ function M.has_clickable_row(line, col)
     return false
   end
   return item.kind == "brand"
+    or item.kind == "compact_toggle"
+    or item.kind == "compact_alert"
     or item.kind == "session"
     or item.kind == "space"
     or item.kind == "new_space_action"
@@ -914,9 +1187,30 @@ function M.activate_line(win, line, col, opts)
   if item.key then
     selected_key = item.key
   end
-  if item.kind == "brand" and callbacks.open_menu then
-    callbacks.open_menu()
+  if item.kind == "brand" then
+    if col and item.compact_cols and col >= item.compact_cols[1] and callbacks.toggle_compact then
+      callbacks.toggle_compact()
+      return true
+    elseif callbacks.open_menu then
+      callbacks.open_menu()
+      return true
+    end
+    return false
+  elseif item.kind == "compact_toggle" and callbacks.toggle_compact then
+    callbacks.toggle_compact()
     return true
+  elseif item.kind == "compact_alert" then
+    if item.action == "next_input" and callbacks.next_input then
+      callbacks.next_input()
+      return true
+    elseif item.action == "next_done" and callbacks.next_done then
+      callbacks.next_done()
+      return true
+    elseif item.action == "review" and callbacks.open_review then
+      callbacks.open_review()
+      return true
+    end
+    return false
   elseif item.kind == "header" then
     if col and item.switch_cols and col >= item.switch_cols[1] and col <= item.switch_cols[2] then
       if callbacks.toggle_view then
@@ -943,7 +1237,7 @@ function M.activate_line(win, line, col, opts)
     callbacks.open_session(item.id)
     return true
   elseif item.kind == "space" then
-    if col and col <= (item.arrow_end_col or 2) then
+    if item.arrow_end_col and col and col <= item.arrow_end_col then
       local sp = store.get_space(item.id)
       if sp then
         sp.collapsed = not sp.collapsed
@@ -1077,6 +1371,12 @@ local function setup_keymaps(buf)
   map("+", open_add, "New session or Space")
   map("a", open_add, "New session or Space")
 
+  map("c", function()
+    if callbacks.toggle_compact then
+      callbacks.toggle_compact()
+    end
+  end, "Toggle compact sidebar rail")
+
   map("m", function()
     if callbacks.open_menu then
       callbacks.open_menu()
@@ -1142,6 +1442,7 @@ local function ensure_buf()
   vim.bo[buf].buflisted = false
   vim.bo[buf].filetype = "womni_sidebar"
   vim.bo[buf].modifiable = false
+  vim.b[buf].minianimate_disable = true
   pcall(vim.api.nvim_buf_set_name, buf, "womni://sidebar")
   setup_keymaps(buf)
 
@@ -1212,20 +1513,18 @@ function M.ensure_width(win)
     return false
   end
   local w = vim.api.nvim_win_get_width(win)
-  if w >= MIN_SIDEBAR_WIDTH then
+  local safe_width = target_width()
+  if store.state.sidebar_compact == true then
+    if w >= safe_width then
+      return false
+    end
+  elseif w >= MIN_SIDEBAR_WIDTH then
     return false
   end
-  local desired = store.state.sidebar_width or config.get().sidebar_width or 36
-  local safe_width = math.min(desired, math.max(12, vim.o.columns - 15))
   if safe_width <= w then
     return false
   end
-  sync_guard = true
-  pcall(vim.api.nvim_win_set_width, win, safe_width)
-  pcall(function()
-    vim.wo[win][0].winfixwidth = true
-  end)
-  sync_guard = false
+  set_win_widths_quietly({ win }, safe_width)
   M.render()
   return true
 end
@@ -1238,6 +1537,31 @@ function M.on_win_resized()
   if win and vim.api.nvim_win_is_valid(win) then
     local w = vim.api.nvim_win_get_width(win)
     local h = vim.api.nvim_win_get_height(win)
+    if store.state.sidebar_compact == true then
+      if w < compact_width() then
+        M.ensure_width(win)
+        vim.schedule(function()
+          M.ensure_width()
+        end)
+        return
+      end
+      if vim.uv.hrtime() < programmatic_resize_until then
+        if w ~= last_rendered_width or h ~= last_rendered_height then
+          M.render()
+        end
+        return
+      end
+      if w ~= last_rendered_width or h ~= last_rendered_height then
+        M.render()
+      end
+      return
+    end
+    if vim.uv.hrtime() < programmatic_resize_until then
+      if w ~= last_rendered_width or h ~= last_rendered_height then
+        M.render()
+      end
+      return
+    end
     if w < MIN_SIDEBAR_WIDTH then
       M.ensure_width(win)
       vim.schedule(function()
@@ -1307,7 +1631,9 @@ function M.render()
 
   local now_ts = util.now()
   local lines, meta, extmarks, highlights
-  if store.state.sidebar_view == "spaces" then
+  if store.state.sidebar_compact == true then
+    lines, meta, extmarks, highlights = build_compact_lines(width, now_ts, win_height)
+  elseif store.state.sidebar_view == "spaces" then
     lines, meta, extmarks, highlights = build_spaces_lines(width, now_ts, win_height)
   else
     lines, meta, extmarks, highlights = build_agents_lines(width, now_ts)
@@ -1358,15 +1684,16 @@ function M.sync_tab(tabpage)
 
   sync_guard = true
   local ok, err = pcall(function()
-    local width = store.state.sidebar_width or config.get().sidebar_width or 36
-    local safe_width = math.min(width, math.max(12, vim.o.columns - 15))
+    local safe_width = target_width()
     local existing = M.find_win_in_tab(tab)
     if existing then
       local buf = ensure_buf()
       if vim.api.nvim_win_get_buf(existing) ~= buf then
         vim.api.nvim_win_set_buf(existing, buf)
       end
-      pcall(vim.api.nvim_win_set_width, existing, safe_width)
+      if vim.api.nvim_win_get_width(existing) ~= safe_width then
+        set_win_widths_quietly({ existing }, safe_width)
+      end
       apply_sidebar_win_opts(existing)
       M.render()
       return
@@ -1445,6 +1772,23 @@ function M.toggle()
   end
 end
 
+function M.toggle_compact()
+  store.state.sidebar_compact = not (store.state.sidebar_compact == true)
+  store.save()
+  if is_open then
+    local safe_width = target_width()
+    local wins = {}
+    for _, tab in ipairs(vim.api.nvim_list_tabpages()) do
+      local win = M.find_win_in_tab(tab)
+      if win and vim.api.nvim_win_is_valid(win) then
+        table.insert(wins, win)
+      end
+    end
+    set_win_widths_quietly(wins, safe_width)
+    M.render()
+  end
+end
+
 function M.toggle_view()
   if store.state.sidebar_view == "agents" then
     store.state.sidebar_view = "spaces"
@@ -1486,6 +1830,8 @@ end
 function M.reset()
   stop_timer()
   stop_resize_timer()
+  stop_mini_anim_timer()
+  programmatic_resize_until = 0
   vim.api.nvim_clear_autocmds({ group = sb_augroup })
   is_open = false
   row_meta = {}

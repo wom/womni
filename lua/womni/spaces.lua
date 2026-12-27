@@ -695,8 +695,7 @@ function M.open_in_main_area(space, bufnr, opts)
       local ok_o, w = pcall(vim.api.nvim_open_win, bufnr, true, { split = "right", win = sb_win })
       if ok_o and w then
         opened_win = w
-        local sb_w = store.state.sidebar_width or config.get().sidebar_width or 36
-        local safe_w = math.min(sb_w, math.max(12, vim.o.columns - 15))
+        local safe_w = require("womni.sidebar").desired_width()
         pcall(vim.api.nvim_win_set_width, sb_win, safe_w)
       end
     end
@@ -1017,7 +1016,7 @@ function M.on_win_closed(closed_win_str)
       vim.cmd("rightbelow vsplit")
       local new_win = vim.api.nvim_get_current_win()
       splash.show_in_win(new_win)
-      local width = store.state.sidebar_width or config.get().sidebar_width
+      local width = require("womni.sidebar").desired_width()
       if vim.api.nvim_win_is_valid(sb_win) then
         pcall(vim.api.nvim_win_set_width, sb_win, width)
       end

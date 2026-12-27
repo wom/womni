@@ -734,6 +734,17 @@ function M.toggle_view()
   sidebar.toggle_view()
 end
 
+function M.toggle_compact()
+  if not sidebar.is_open() then
+    store.state.sidebar_compact = true
+    store.save()
+    ensure_audit_and_poll()
+    sidebar.open()
+    return
+  end
+  sidebar.toggle_compact()
+end
+
 function M.open_review(opts)
   return review.open(opts)
 end

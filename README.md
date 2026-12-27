@@ -73,6 +73,7 @@ Using [`lazy.nvim`](https://github.com/folke/lazy.nvim):
 | `v` | Open session in a vertical split |
 | `s` | Open session in a horizontal split |
 | `<Tab>` | Toggle between combined **Spaces** and full-height **Agents** views |
+| `c` | Toggle compact 4-column sidebar icon rail |
 | `<Space>` / `za` | Fold or unfold the selected group |
 | `a` / `+` | New session or Space |
 | `N` | New Space |
@@ -87,7 +88,7 @@ Using [`lazy.nvim`](https://github.com/folke/lazy.nvim):
 
 ### Mouse & Panes
 
-- **Sidebar:** Left-click a row to switch or open (click the top `◈ womni` bar to open the menu, click an arrow or the bottom `Agents` header to fold, or click `[+]` to add). Right-click anywhere in the sidebar (Space, session, group, or blank area) for a context menu (including git worktree actions on Spaces).
+- **Sidebar:** Left-click a row to switch or open (click the top `◈ womni` bar to open the menu, click `«` to minify into a 4-column icon rail or `»` to expand, click an arrow or the bottom `Agents` header to fold, or click `[+]` to add). Right-click anywhere in the sidebar (Space, session, group, or blank area) for a context menu (including git worktree actions on Spaces).
 - **Main panes:** Right-click opens the pane context menu (Rename, Split right/down, Zoom/Unzoom, Paste, Scrollback, `Send right-clicks to pane` per-buffer passthrough toggle, Close pane, Stop/Forget). Re-enable right-click interception anytime via `<M-a> P`.
 - **Scrolling:** Mouse wheel and `PageUp`/`PageDown` (or `S-PageUp`/`S-PageDown`) scroll tmux history natively in-place. Press `Esc` or scroll back to the bottom to return to live input. `:WomniScrollback` opens full scrollback in a Neovim scratch buffer.
 
@@ -124,6 +125,7 @@ require("womni").setup({
   pane_right_click = true,      -- right-click main panes for split/zoom/close menu
   click_to_open = true,         -- left/right-click support in the sidebar
   sidebar_width = 36,
+  compact_width = 4,            -- minified icon-rail width (`c` / `«` / `:WomniCompact`)
   menu_key = "<M-a>",           -- global chord in Normal & Terminal mode
   tmux_socket = "womni",        -- private tmux server socket name
   window_title = true,          -- update terminal tab/window title with attention counts
@@ -188,6 +190,7 @@ require("womni").setup({
 | `:Womni` | Open or focus the global sidebar |
 | `:WomniStart <provider> [cwd]` | Start `codex`, `copilot`, `claude`, `agy`, or `shell` in the active Space |
 | `:WomniToggleView` | Switch sidebar between combined **Spaces** and full-height **Agents** views |
+| `:WomniCompact` | Toggle compact 4-column icon-rail sidebar |
 | `:WomniMenu` | Open the floating popup menu (also `<M-a>`) |
 | `:WomniNextInput` | Jump to the oldest `Needs you` agent across all Spaces |
 | `:WomniNextDone` | Jump to the oldest unread `Done` agent across all Spaces |

@@ -271,17 +271,19 @@ function M.open(pre_menu_override)
   end
 
   local zoom_lbl = (active_sp and spaces.is_zoomed(active_sp)) and "Unzoom pane" or "Zoom pane"
+  local compact_lbl = (store.state.sidebar_compact == true) and "Expand sidebar" or "Minify sidebar"
   local pt_on = cur_buf and vim.api.nvim_buf_is_valid(cur_buf) and vim.b[cur_buf].womni_right_click_passthrough == true
   local pt_lbl = pt_on and "Intercept right-clicks" or "Right-click passthrough"
 
   table.insert(lines, "")
   table.insert(lines, "UI / Host")
   table.insert(lines, string.format("  [s] Toggle sidebar   [v] Switch view (%s)   [r] Review sessions", store.state.sidebar_view))
-  table.insert(lines, string.format("  [z] %-16s [P] %s", zoom_lbl, pt_lbl))
+  table.insert(lines, string.format("  [M] %-16s [z] %-16s [P] %s", compact_lbl, zoom_lbl, pt_lbl))
   table.insert(lines, "  [L] Scrollback       [q/<Esc>] Close")
   bindings["x"] = function() actions.stop_current(cur_sid) end
   bindings["f"] = function() actions.forget_stopped(cur_sid) end
   bindings["s"] = function() actions.toggle_sidebar() end
+  bindings["M"] = function() actions.toggle_compact() end
   bindings["v"] = function() actions.toggle_view() end
   bindings["r"] = function() actions.open_review() end
   bindings["z"] = function() actions.toggle_zoom() end
@@ -510,6 +512,11 @@ function M.open_context(item, opts)
       key = "v",
       label = (store.state.sidebar_view == "spaces") and "Switch to Agents view" or "Switch to Spaces view",
       fn = function() actions.toggle_view() end,
+    })
+    table.insert(entries, {
+      key = "c",
+      label = (store.state.sidebar_compact == true) and "Expand sidebar" or "Minify sidebar (rail)",
+      fn = function() actions.toggle_compact() end,
     })
     table.insert(entries, { key = "N", label = "New space", fn = function() actions.new_space() end })
     table.insert(entries, {

@@ -40,6 +40,7 @@ function M.defaults()
     open_mode = "reuse",
     pane_right_click = true,
     sidebar_width = 36,
+    compact_width = 4,
     click_to_open = true,
     poll_ms = 2000,
     menu_key = "<M-a>",
