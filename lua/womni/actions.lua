@@ -33,6 +33,39 @@ function M.reset_hook_warnings()
   warned_hook_providers = {}
 end
 
+local function in_terminal_mode()
+  local m = vim.api.nvim_get_mode().mode
+  return type(m) == "string" and m:sub(1, 1) == "t"
+end
+
+local function run_out_of_terminal(fn)
+  if not in_terminal_mode() then
+    return fn(nil)
+  end
+  local pre = {
+    win = vim.api.nvim_get_current_win(),
+    buf = vim.api.nvim_get_current_buf(),
+    mode = "t",
+  }
+  pcall(vim.cmd, "stopinsert")
+  vim.schedule(function()
+    fn(pre)
+  end)
+  return true
+end
+
+local function restore_terminal_if_origin(pre)
+  if pre
+    and pre.mode == "t"
+    and pre.buf
+    and vim.api.nvim_buf_is_valid(pre.buf)
+    and vim.api.nvim_get_current_buf() == pre.buf
+    and vim.bo[pre.buf].buftype == "terminal"
+  then
+    pcall(vim.cmd, "startinsert")
+  end
+end
+
 local function jump_to_agent(target, opts)
   opts = opts or {}
   if not target then
@@ -67,6 +100,13 @@ function M.next_input(opts)
     vim.notify("womni: no agents waiting for input", vim.log.levels.INFO)
     return nil
   end
+  if not opts.origin_override and in_terminal_mode() then
+    return run_out_of_terminal(function(pre)
+      if not M.next_input(vim.tbl_extend("force", opts, { origin_override = pre })) then
+        restore_terminal_if_origin(pre)
+      end
+    end)
+  end
   return jump_to_agent(target, {
     enter_insert = true,
     origin_override = opts.origin_override,
@@ -80,6 +120,13 @@ function M.next_done(opts)
     vim.notify("womni: no unread completions", vim.log.levels.INFO)
     return nil
   end
+  if not opts.origin_override and in_terminal_mode() then
+    return run_out_of_terminal(function(pre)
+      if not M.next_done(vim.tbl_extend("force", opts, { origin_override = pre })) then
+        restore_terminal_if_origin(pre)
+      end
+    end)
+  end
   local res = jump_to_agent(target, {
     enter_insert = false,
     origin_override = opts.origin_override,
@@ -91,6 +138,17 @@ function M.next_done(opts)
 end
 
 function M.back()
+  if not status.get_triage_origin() then
+    vim.notify("womni: no previous triage origin", vim.log.levels.INFO)
+    return false
+  end
+  if in_terminal_mode() then
+    return run_out_of_terminal(function(pre)
+      if not M.back() then
+        restore_terminal_if_origin(pre)
+      end
+    end)
+  end
   local origin = status.clear_triage()
   if not origin then
     vim.notify("womni: no previous triage origin", vim.log.levels.INFO)
@@ -150,23 +208,271 @@ function M.select_space(space_id)
   return sp
 end
 
+local SKIP_DIR_NAMES = {
+  node_modules = true,
+  target = true,
+  dist = true,
+  build = true,
+  vendor = true,
+  venv = true,
+  [".venv"] = true,
+  __pycache__ = true,
+  [".git"] = true,
+  [".cache"] = true,
+  [".next"] = true,
+  [".nuxt"] = true,
+  out = true,
+}
+
+local COMMON_DEV_ROOTS = {
+  "src",
+  "code",
+  "projects",
+  "dev",
+  "work",
+  "repos",
+  "workspace",
+  "git",
+}
+
+local MAX_DISCOVER_DIRS = 500
+local MAX_DISCOVER_DEPTH = 2
+
+local function has_git_marker(dir)
+  return vim.uv.fs_stat(vim.fs.joinpath(dir, ".git")) ~= nil
+end
+
+function M.discover_space_dirs(opts)
+  opts = opts or {}
+  local default_raw = opts.default_dir or vim.fn.getcwd()
+  local default_dir = (type(default_raw) == "string" and default_raw ~= "") and util.normalize_dir(default_raw) or nil
+  local home = vim.env.HOME or vim.uv.os_homedir() or ""
+  local norm_home = (home ~= "") and util.normalize_dir(home) or ""
+
+  local roots = {}
+  local seen_roots = {}
+  local function add_root(r, allow_home)
+    if type(r) ~= "string" or r == "" then
+      return
+    end
+    local nr = util.normalize_dir(r)
+    if nr == "" or nr == "/" or (not allow_home and norm_home ~= "" and nr == norm_home) then
+      return
+    end
+    if not seen_roots[nr] and util.dir_exists(nr) then
+      seen_roots[nr] = true
+      table.insert(roots, nr)
+    end
+  end
+
+  local cfg_roots = config.get().space_roots
+  local has_cfg_roots = type(cfg_roots) == "table" and #cfg_roots > 0
+  if has_cfg_roots then
+    for _, r in ipairs(cfg_roots) do
+      add_root(r, true)
+    end
+  else
+    for _, sp in ipairs(store.state.spaces) do
+      if type(sp.dir) == "string" and sp.dir ~= "" then
+        add_root(vim.fs.dirname(util.normalize_dir(sp.dir)), false)
+      end
+    end
+    if default_dir then
+      add_root(vim.fs.dirname(default_dir), false)
+    end
+    if norm_home ~= "" then
+      for _, sub in ipairs(COMMON_DEV_ROOTS) do
+        add_root(vim.fs.joinpath(norm_home, sub), false)
+      end
+    end
+  end
+
+  local existing_exact = {}
+  local existing_real = {}
+  for _, sp in ipairs(store.state.spaces) do
+    if type(sp.dir) == "string" and sp.dir ~= "" then
+      local nd = util.normalize_dir(sp.dir)
+      existing_exact[nd] = existing_exact[nd] or sp.name
+      local real = vim.uv.fs_realpath(nd)
+      if real then
+        existing_real[real] = existing_real[real] or sp.name
+      end
+    end
+  end
+
+  local candidates = {}
+  local seen_dirs = {}
+  local function add_candidate(dir_path, is_git, is_default)
+    if #candidates >= MAX_DISCOVER_DIRS then
+      return
+    end
+    local nd = util.normalize_dir(dir_path)
+    if nd == "" or seen_dirs[nd] then
+      return
+    end
+    local real = vim.uv.fs_realpath(nd)
+    local key = real or nd
+    if seen_dirs[key] then
+      return
+    end
+    seen_dirs[nd] = true
+    seen_dirs[key] = true
+    table.insert(candidates, {
+      path = nd,
+      short = util.short_dir(nd),
+      is_git = is_git == true,
+      existing_space = existing_exact[nd] or existing_real[key],
+      is_default = is_default == true,
+    })
+  end
+
+  if default_dir and util.dir_exists(default_dir) then
+    add_candidate(default_dir, has_git_marker(default_dir), true)
+  end
+
+  local function scan(dir, depth)
+    if #candidates >= MAX_DISCOVER_DIRS or depth > MAX_DISCOVER_DEPTH then
+      return
+    end
+    local req = vim.uv.fs_scandir(dir)
+    if not req then
+      return
+    end
+    while #candidates < MAX_DISCOVER_DIRS do
+      local name, ftype = vim.uv.fs_scandir_next(req)
+      if not name then
+        break
+      end
+      if name:sub(1, 1) ~= "." and not SKIP_DIR_NAMES[name] then
+        local full = vim.fs.joinpath(dir, name)
+        local is_dir = (ftype == "directory")
+        if not is_dir and (ftype == "link" or ftype == nil) then
+          local st = vim.uv.fs_stat(full)
+          is_dir = st ~= nil and st.type == "directory"
+        end
+        if is_dir then
+          local is_git = has_git_marker(full)
+          add_candidate(full, is_git, false)
+          if depth < MAX_DISCOVER_DEPTH and not is_git then
+            scan(full, depth + 1)
+          end
+        end
+      end
+    end
+  end
+
+  for _, root in ipairs(roots) do
+    if has_cfg_roots and has_git_marker(root) then
+      add_candidate(root, true, false)
+    else
+      scan(root, 1)
+    end
+    if #candidates >= MAX_DISCOVER_DIRS then
+      break
+    end
+  end
+
+  table.sort(candidates, function(a, b)
+    if a.is_default ~= b.is_default then
+      return a.is_default
+    end
+    local function rank(c)
+      if not c.existing_space and c.is_git then
+        return 1
+      elseif not c.existing_space then
+        return 2
+      end
+      return 3
+    end
+    local ra, rb = rank(a), rank(b)
+    if ra ~= rb then
+      return ra < rb
+    end
+    return a.short:lower() < b.short:lower()
+  end)
+
+  return candidates
+end
+
+local function pick_directory(opts, cb)
+  opts = opts or {}
+  local items = M.discover_space_dirs(opts)
+  table.insert(items, { custom = true, label = "[Type custom path...]" })
+  vim.ui.select(items, {
+    prompt = opts.prompt or "Select directory",
+    format_item = function(item)
+      if item.custom then
+        return item.label
+      end
+      local label = item.short
+      if item.is_git then
+        label = label .. " (git)"
+      end
+      if item.existing_space then
+        label = label .. " [space: " .. item.existing_space .. "]"
+      end
+      return label
+    end,
+  }, function(choice)
+    if not choice then
+      return
+    end
+    if choice.custom then
+      vim.ui.input({
+        prompt = opts.input_prompt or "Directory: ",
+        default = opts.default_dir or vim.fn.getcwd(),
+        completion = "dir",
+      }, function(input_dir)
+        local trimmed_dir = input_dir and vim.trim(input_dir) or ""
+        if trimmed_dir == "" then
+          return
+        end
+        cb(trimmed_dir, { from_picker = false })
+      end)
+    else
+      cb(choice.path, { from_picker = true })
+    end
+  end)
+end
+
 function M.new_space(name, dir)
   if name and name ~= "" then
     return spaces.create_space(name, dir or vim.fn.getcwd())
   end
-  vim.ui.input({ prompt = "Space name: " }, function(input_name)
-    local trimmed = input_name and vim.trim(input_name) or ""
-    if trimmed == "" then
+  if in_terminal_mode() then
+    return run_out_of_terminal(function()
+      M.new_space(name, dir)
+    end)
+  end
+  local function prompt_name_and_create(chosen_dir, pick_opts)
+    if type(chosen_dir) ~= "string" then
       return
     end
-    vim.ui.input({ prompt = "Directory: ", default = dir or vim.fn.getcwd(), completion = "dir" }, function(input_dir)
-      local trimmed_dir = input_dir and vim.trim(input_dir) or ""
-      if trimmed_dir == "" then
+    local raw_dir = (pick_opts and pick_opts.from_picker) and chosen_dir or vim.trim(chosen_dir)
+    if raw_dir == "" then
+      return
+    end
+    local clean_dir = util.normalize_dir(raw_dir)
+    if clean_dir == "" then
+      return
+    end
+    local default_name = vim.fs.basename(clean_dir)
+    vim.ui.input({ prompt = "Space name: ", default = default_name }, function(input_name)
+      local trimmed = input_name and vim.trim(input_name) or ""
+      if trimmed == "" then
         return
       end
-      spaces.create_space(trimmed, trimmed_dir)
+      local sp, err = spaces.create_space(trimmed, clean_dir)
+      if not sp and err then
+        vim.notify("womni: " .. tostring(err), vim.log.levels.ERROR)
+      end
     end)
-  end)
+  end
+  if dir and dir ~= "" then
+    prompt_name_and_create(dir)
+    return
+  end
+  pick_directory({ prompt = "New Space directory", default_dir = vim.fn.getcwd() }, prompt_name_and_create)
 end
 
 local function ensure_audit_and_poll(opts)
@@ -235,6 +541,11 @@ end
 
 function M.resume_copilot_session(space_id, opts)
   opts = opts or {}
+  if in_terminal_mode() then
+    return run_out_of_terminal(function()
+      M.resume_copilot_session(space_id, opts)
+    end)
+  end
   local copilot = require("womni.providers.copilot")
   local sp = resolve_space(space_id)
   local sp_id = sp and sp.id or nil
@@ -310,6 +621,22 @@ function M.resume_copilot_session(space_id, opts)
 end
 
 function M.toggle_zoom(win)
+  if in_terminal_mode() then
+    local target_w = win or vim.api.nvim_get_current_win()
+    local target_buf = (target_w and vim.api.nvim_win_is_valid(target_w))
+      and vim.api.nvim_win_get_buf(target_w)
+      or nil
+    return run_out_of_terminal(function()
+      M.toggle_zoom(target_w)
+      if target_buf
+        and vim.api.nvim_buf_is_valid(target_buf)
+        and vim.api.nvim_get_current_buf() == target_buf
+        and vim.bo[target_buf].buftype == "terminal"
+      then
+        pcall(vim.cmd, "startinsert")
+      end
+    end)
+  end
   local sp = nil
   if win and vim.api.nvim_win_is_valid(win) then
     sp = store.get_space_by_tabpage(vim.api.nvim_win_get_tabpage(win))
@@ -452,11 +779,15 @@ function M.set_space_dir(space_id, new_dir)
     vim.notify("womni: no space selected", vim.log.levels.INFO)
     return false
   end
-  local function apply(val)
-    if val == nil or vim.trim(val) == "" then
+  local function apply(val, pick_opts)
+    if type(val) ~= "string" then
       return false
     end
-    local clean_dir = util.normalize_dir(vim.trim(val))
+    local raw_dir = (pick_opts and pick_opts.from_picker) and val or vim.trim(val)
+    if raw_dir == "" then
+      return false
+    end
+    local clean_dir = util.normalize_dir(raw_dir)
     if not util.dir_exists(clean_dir) then
       vim.notify("womni: directory does not exist: " .. clean_dir, vim.log.levels.ERROR)
       return false
@@ -475,7 +806,11 @@ function M.set_space_dir(space_id, new_dir)
   if new_dir ~= nil then
     return apply(new_dir)
   end
-  vim.ui.input({ prompt = "Space directory: ", default = sp.dir or vim.fn.getcwd(), completion = "dir" }, apply)
+  pick_directory({
+    prompt = "Space directory (" .. sp.name .. ")",
+    default_dir = sp.dir or vim.fn.getcwd(),
+    input_prompt = "Space directory: ",
+  }, apply)
   return true
 end
 
@@ -720,12 +1055,22 @@ function M.toggle_sidebar()
 end
 
 function M.focus_sidebar()
+  if in_terminal_mode() then
+    return run_out_of_terminal(function()
+      M.focus_sidebar()
+    end)
+  end
   ensure_audit_and_poll()
   sidebar.open({ focus = true })
   splash.open_popup({ once = true })
 end
 
 function M.open_splash()
+  if in_terminal_mode() then
+    return run_out_of_terminal(function()
+      M.open_splash()
+    end)
+  end
   local _, buf = splash.open_popup()
   return buf
 end
@@ -746,6 +1091,11 @@ function M.toggle_compact()
 end
 
 function M.open_review(opts)
+  if in_terminal_mode() then
+    return run_out_of_terminal(function()
+      M.open_review(opts)
+    end)
+  end
   return review.open(opts)
 end
 
@@ -760,6 +1110,11 @@ local STATUS_PRIORITY = {
 }
 
 function M.goto_picker()
+  if in_terminal_mode() then
+    return run_out_of_terminal(function()
+      M.goto_picker()
+    end)
+  end
   local sessions = store.all_sessions()
   table.sort(sessions, function(a, b)
     local pa = STATUS_PRIORITY[a.status or "unknown"] or 6
@@ -842,6 +1197,11 @@ local function unique_worktree_space_name(repo_name, branch)
 end
 
 function M.new_worktree(space_id, branch_override)
+  if in_terminal_mode() then
+    return run_out_of_terminal(function()
+      M.new_worktree(space_id, branch_override)
+    end)
+  end
   local sp = resolve_space(space_id)
   if not sp then
     vim.notify("womni: no active Space", vim.log.levels.INFO)
@@ -1064,6 +1424,13 @@ function M.delete_worktree_checkout(space_id, opts)
 end
 
 function M.scrollback(session_id)
+  if in_terminal_mode() then
+    local resolved = resolve_session(session_id)
+    local resolved_id = resolved and resolved.id or session_id
+    return run_out_of_terminal(function()
+      M.scrollback(resolved_id)
+    end)
+  end
   local sess = resolve_session(session_id)
   local buf, err = terminal.open_scrollback(sess)
   if not buf and err then

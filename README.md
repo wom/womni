@@ -152,6 +152,7 @@ require("womni").setup({
   state_dir = vim.fs.joinpath(vim.fn.stdpath("state"), "womni"),
   journal_dir = nil, -- defaults to <state_dir>/journal
   copilot_state_dir = vim.fs.joinpath(copilot_home, "session-state"), -- $COPILOT_HOME or ~/.copilot
+  space_roots = nil, -- roots scanned by New Space directory picker (defaults to Space parents + common dev dirs)
   reporter_path = nil, -- defaults to bundled bin/womni-report
   hooks = {
     codex_path = vim.fs.joinpath(vim.env.HOME or "", ".codex", "hooks.json"),
@@ -185,9 +186,12 @@ require("womni").setup({
 
 ## Commands
 
+All interactive commands are Terminal-mode-safe and can be mapped directly with `mode = { "n", "t" }` (no `<C-\><C-n>` wrapper needed).
+
 | Command | Action |
 | --- | --- |
 | `:Womni` | Open or focus the global sidebar |
+| `:WomniToggle` | Toggle the global sidebar open or closed |
 | `:WomniStart <provider> [cwd]` | Start `codex`, `copilot`, `claude`, `agy`, or `shell` in the active Space |
 | `:WomniToggleView` | Switch sidebar between combined **Spaces** and full-height **Agents** views |
 | `:WomniCompact` | Toggle compact 4-column icon-rail sidebar |

@@ -1011,4 +1011,188 @@ H.test("Claude Code: womni-report subagent guards, lifecycle, shell promotion, a
   H.assert_eq(util.read_file(bad_path), "{broken json", "malformed file untouched")
 end)
 
+H.test("Terminal-mode-safe commands and :WomniToggle work cleanly without wrappers", function()
+  local env_tm = H.new_temp_env()
+  local ctx_tm = H.setup_fresh_womni(env_tm)
+  local sidebar = require("womni.sidebar")
+  local sp1 = spaces.create_space("tm-one", env_tm.space_a)
+  local sp2 = spaces.create_space("tm-two", env_tm.space_b)
+  terminal.set_jobstart(function(_cmd, opts)
+    return vim.fn.jobstart({ "sh", "-c", "sleep 5" }, opts)
+  end)
+  local s1 = terminal.start_session({ space = sp1, provider = "codex" })
+  local s2 = terminal.start_session({ space = sp2, provider = "claude" })
+  local s_done = terminal.start_session({ space = sp2, provider = "agy" })
+  terminal.set_jobstart(function(cmd, opts)
+    local id = ctx_tm.mock_jobs.next_id
+    ctx_tm.mock_jobs.next_id = ctx_tm.mock_jobs.next_id + 1
+    table.insert(ctx_tm.mock_jobs.launched, { id = id, cmd = cmd, opts = opts })
+    return id
+  end)
+  s2.status = "needs_you"
+  s2.needs_you_since = 10
+  s_done.status = "done"
+  s_done.done_since = 20
+
+  -- 1. :WomniToggle exists and toggles sidebar open/closed
+  H.assert_true(vim.fn.exists(":WomniToggle") == 2, ":WomniToggle command registered")
+  vim.cmd("WomniToggle")
+  H.assert_true(sidebar.is_open(), ":WomniToggle opened sidebar")
+  vim.cmd("WomniToggle")
+  H.assert_false(sidebar.is_open(), ":WomniToggle closed sidebar")
+
+  -- 2. Simulate Terminal mode via nvim_get_mode override
+  local orig_get_mode = vim.api.nvim_get_mode
+  local orig_select = vim.ui.select
+  local orig_cmd = vim.cmd
+  local fake_mode = "t"
+  local cmds = {}
+  local ok_tm, err_tm = pcall(function()
+    vim.api.nvim_get_mode = function()
+      return { mode = fake_mode, blocking = false }
+    end
+    vim.cmd = function(c)
+      if c == "stopinsert" then
+        fake_mode = "n"
+        table.insert(cmds, c)
+        return
+      elseif c == "startinsert" then
+        fake_mode = "t"
+        table.insert(cmds, c)
+        return
+      end
+      return orig_cmd(c)
+    end
+
+    -- Empty triage commands must stay in Terminal mode (do not call stopinsert)
+    local saved_s2_status, saved_done_status = s2.status, s_done.status
+    s2.status = "idle"
+    s_done.status = "idle"
+    status.clear_triage()
+    spaces.switch_space(sp1.id)
+    actions.open_session(s1.id)
+    fake_mode = "t"
+    cmds = {}
+    H.assert_eq(actions.next_input(), nil, "empty next_input returns nil")
+    H.assert_eq(actions.next_done(), nil, "empty next_done returns nil")
+    H.assert_false(actions.back(), "empty back returns false")
+    H.assert_eq(#cmds, 0, "empty triage commands do not call stopinsert")
+    H.assert_eq(fake_mode, "t", "empty triage commands stay in terminal mode")
+    s2.status = saved_s2_status
+    s_done.status = saved_done_status
+
+    -- next_input from Terminal mode captures origin with was_insert = true and jumps
+    spaces.switch_space(sp1.id)
+    actions.open_session(s1.id)
+    fake_mode = "t"
+    cmds = {}
+    actions.next_input()
+    H.assert_eq(cmds[1], "stopinsert", "next_input stopped insert from terminal mode")
+    H.assert_true(vim.wait(500, function()
+      return store.state.active_space_id == sp2.id and vim.api.nvim_get_current_buf() == s2.bufnr
+    end, 10), "next_input scheduled jump to s2")
+    local origin = status.get_triage_origin()
+    H.assert_true(origin ~= nil and origin.space_id == sp1.id and origin.was_insert == true, "origin preserved was_insert=true")
+
+    -- back() returns cleanly to s1
+    fake_mode = "t"
+    actions.back()
+    H.assert_true(vim.wait(500, function()
+      return store.state.active_space_id == sp1.id and vim.api.nvim_get_current_buf() == s1.bufnr
+    end, 10), "back scheduled return to s1")
+
+    -- next_done from Terminal mode jumps and acknowledges
+    fake_mode = "t"
+    actions.next_done()
+    H.assert_true(vim.wait(500, function()
+      return store.state.active_space_id == sp2.id and vim.api.nvim_get_current_buf() == s_done.bufnr
+    end, 10), "next_done scheduled jump to s_done")
+
+    -- focus_sidebar from Terminal mode opens/focuses sidebar (first call may show one-time splash popup)
+    local splash = require("womni.splash")
+    fake_mode = "t"
+    actions.focus_sidebar()
+    H.assert_true(vim.wait(500, function()
+      return sidebar.is_open() and (sidebar.is_sidebar_win(vim.api.nvim_get_current_win()) or splash.is_popup_open())
+    end, 10), "focus_sidebar scheduled open from terminal mode")
+    splash.close_popup()
+    fake_mode = "t"
+    actions.focus_sidebar()
+    H.assert_true(vim.wait(500, function()
+      return sidebar.is_open() and sidebar.is_sidebar_win(vim.api.nvim_get_current_win())
+    end, 10), "focus_sidebar scheduled focus from terminal mode")
+    sidebar.close()
+
+    -- goto_picker from Terminal mode opens picker
+    local picker_opened = false
+    vim.ui.select = function(_items, _opts, cb)
+      picker_opened = true
+      cb(nil)
+    end
+    fake_mode = "t"
+    actions.goto_picker()
+    H.assert_true(vim.wait(500, function() return picker_opened end, 10), "goto_picker scheduled from terminal mode")
+
+    -- toggle_zoom from Terminal mode zooms & unzooms right-hand split and restores Terminal mode
+    spaces.switch_space(sp2.id)
+    actions.open_session(s2.id)
+    actions.open_session(s_done.id, { force_split = true, split_cmd = "rightbelow vsplit" })
+    H.assert_eq(vim.api.nvim_get_current_buf(), s_done.bufnr, "right-hand split focused on s_done")
+    fake_mode = "t"
+    cmds = {}
+    actions.toggle_zoom()
+    H.assert_true(vim.wait(500, function() return spaces.is_zoomed(sp2) end, 10), "toggle_zoom zoomed from terminal mode")
+    H.assert_eq(vim.api.nvim_get_current_buf(), s_done.bufnr, "zoom keeps s_done buffer focused")
+    H.assert_eq(cmds[#cmds], "startinsert", "zoom restores terminal insert mode")
+    fake_mode = "t"
+    cmds = {}
+    actions.toggle_zoom()
+    H.assert_true(vim.wait(500, function() return not spaces.is_zoomed(sp2) end, 10), "toggle_zoom unzoomed from terminal mode")
+    H.assert_eq(vim.api.nvim_get_current_buf(), s_done.bufnr, "unzoom restores s_done buffer focus")
+    H.assert_eq(cmds[#cmds], "startinsert", "unzoom restores terminal insert mode even if win id changed")
+    H.assert_eq(fake_mode, "t", "unzoom leaves terminal back in insert mode")
+
+    -- Rejected triage jumps (live ownership refused) restore Terminal mode on origin pane
+    local orig_verify = terminal.verify_live_ownership
+    terminal.verify_live_ownership = function()
+      return false, "session attached elsewhere"
+    end
+    local ok_rj, err_rj = pcall(function()
+      spaces.switch_space(sp1.id)
+      actions.open_session(s1.id)
+      s2.status = "needs_you"
+      s_done.status = "done"
+
+      fake_mode = "t"
+      cmds = {}
+      actions.next_input()
+      H.assert_true(vim.wait(500, function() return cmds[#cmds] == "startinsert" end, 10), "rejected next_input restored startinsert")
+      H.assert_eq(vim.api.nvim_get_current_buf(), s1.bufnr, "rejected next_input kept origin buffer focused")
+      H.assert_eq(fake_mode, "t", "rejected next_input stayed in terminal mode")
+
+      fake_mode = "t"
+      cmds = {}
+      actions.next_done()
+      H.assert_true(vim.wait(500, function() return cmds[#cmds] == "startinsert" end, 10), "rejected next_done restored startinsert")
+      H.assert_eq(vim.api.nvim_get_current_buf(), s1.bufnr, "rejected next_done kept origin buffer focused")
+      H.assert_eq(fake_mode, "t", "rejected next_done stayed in terminal mode")
+    end)
+    terminal.verify_live_ownership = orig_verify
+    if not ok_rj then
+      error(err_rj, 0)
+    end
+  end)
+  vim.api.nvim_get_mode = orig_get_mode
+  vim.ui.select = orig_select
+  vim.cmd = orig_cmd
+  for _, sess in ipairs({ s1, s2, s_done }) do
+    if sess.job_id and sess.job_id > 0 then
+      pcall(vim.fn.jobstop, sess.job_id)
+    end
+  end
+  if not ok_tm then
+    error(err_tm, 0)
+  end
+end)
+
 H.summary("test_status_triage")

@@ -48,6 +48,7 @@ function M.defaults()
     tmux_socket = "womni",
     auto_open_on_empty = false,
     worktree_dir = vim.fs.joinpath(vim.fn.stdpath("data"), "womni", "worktrees"),
+    space_roots = nil,
     window_title = true,
     notifications = {
       enabled = true,
@@ -94,6 +95,15 @@ end
 local function resolve_paths(opts)
   opts.state_dir = normalize_opt_path(opts.state_dir)
   opts.worktree_dir = normalize_opt_path(opts.worktree_dir)
+  if type(opts.space_roots) == "table" then
+    local norm_roots = {}
+    for _, r in ipairs(opts.space_roots) do
+      if type(r) == "string" and r ~= "" then
+        table.insert(norm_roots, normalize_opt_path(r))
+      end
+    end
+    opts.space_roots = norm_roots
+  end
   opts.copilot_state_dir = normalize_opt_path(opts.copilot_state_dir)
   if type(opts.hooks) == "table" then
     opts.hooks.codex_path = normalize_opt_path(opts.hooks.codex_path)
@@ -154,6 +164,8 @@ function M.setup_highlights()
   set(0, "WomniStopped", { default = true, link = "Comment" })
   set(0, "WomniUnmatchedWarn", { default = true, link = "WarningMsg" })
   set(0, "WomniSpaceName", { default = true, link = "Title" })
+  set(0, "WomniSpaceInactive", { default = true, link = "Comment" })
+  set(0, "WomniFocusedRow", { default = true, link = "CursorLine" })
   set(0, "WomniAction", { default = true, link = "Special" })
   set(0, "WomniVisible", { default = true, link = "Special" })
   set(0, "WomniDim", { default = true, link = "NonText" })

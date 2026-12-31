@@ -113,6 +113,11 @@ local function register_commands()
     actions.focus_sidebar()
   end, { desc = "Open or focus the womni global sidebar" })
 
+  vim.api.nvim_create_user_command("WomniToggle", function()
+    activated = true
+    actions.toggle_sidebar()
+  end, { desc = "Toggle the womni global sidebar" })
+
   vim.api.nvim_create_user_command("WomniStart", function(opts)
     activated = true
     local args = opts.fargs

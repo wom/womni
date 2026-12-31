@@ -528,20 +528,37 @@ H.test("open_mode reuse swaps in place, protects code files, supports explicit s
   H.assert_eq(vim.api.nvim_get_current_buf(), s2.bufnr, "s2 is active in main pane")
   H.assert_true(vim.api.nvim_buf_is_valid(s1.bufnr), "hidden s1 buffer kept alive")
 
-  -- Sidebar shows visibility indicator for focused session (s2) and not hidden session (s1)
+  -- Sidebar shows visibility rails for active Space, focused pane (┃ + row tint), split sibling (│), and background Space splits (┆)
   store.state.sidebar_view = "spaces"
   sidebar.render()
-  local sb_txt = table.concat(vim.api.nvim_buf_get_lines(sidebar.get_bufnr(), 0, -1, false), "\n")
-  H.assert_contains(sb_txt, "▸", "focused session has ▸ indicator")
-  local s1_row, s2_row
+  local sbuf = sidebar.get_bufnr()
+  local sb_txt = table.concat(vim.api.nvim_buf_get_lines(sbuf, 0, -1, false), "\n")
+  H.assert_contains(sb_txt, "┃", "focused session has ┃ rail")
+  H.assert_contains(sb_txt, "▌", "active Space has ▌ left bar")
+  local s1_row, s2_row, sp_row
   for idx, item in ipairs(sidebar.row_meta_snapshot()) do
+    if item.kind == "space" and item.id == sp.id then sp_row = idx end
     if item.kind == "session" and item.id == s1.id then s1_row = idx end
     if item.kind == "session" and item.id == s2.id then s2_row = idx end
   end
-  local s1_line = vim.api.nvim_buf_get_lines(sidebar.get_bufnr(), s1_row - 1, s1_row, false)[1]
-  local s2_line = vim.api.nvim_buf_get_lines(sidebar.get_bufnr(), s2_row - 1, s2_row, false)[1]
-  H.assert_not_contains(s1_line, "▸", "hidden s1 does not have ▸")
-  H.assert_contains(s2_line, "▸", "focused s2 has ▸")
+  local sp_line = vim.api.nvim_buf_get_lines(sbuf, sp_row - 1, sp_row, false)[1]
+  local s1_line = vim.api.nvim_buf_get_lines(sbuf, s1_row - 1, s1_row, false)[1]
+  local s2_line = vim.api.nvim_buf_get_lines(sbuf, s2_row - 1, s2_row, false)[1]
+  H.assert_contains(sp_line, "▌", "active Space header marked with ▌")
+  H.assert_not_contains(s1_line, "┃", "hidden s1 does not have ┃")
+  H.assert_not_contains(s1_line, "│", "hidden s1 does not have │")
+  H.assert_contains(s2_line, "┃", "focused s2 has ┃")
+
+  local sb_ns = vim.api.nvim_create_namespace("womni_sidebar")
+  local s2_ems = vim.api.nvim_buf_get_extmarks(sbuf, sb_ns, { s2_row - 1, 0 }, { s2_row - 1, -1 }, { details = true })
+  local has_focus_hl = false
+  for _, em in ipairs(s2_ems) do
+    if em[4] and em[4].line_hl_group == "WomniFocusedRow" then
+      has_focus_hl = true
+      break
+    end
+  end
+  H.assert_true(has_focus_hl, "focused row has WomniFocusedRow line_hl_group")
 
   -- Switching back to s1 swaps in place without splitting
   actions.open_session(s1.id)
@@ -551,6 +568,40 @@ H.test("open_mode reuse swaps in place, protects code files, supports explicit s
   -- Explicit vertical split and horizontal split
   actions.open_session(s2.id, { force_split = true, split_cmd = "rightbelow vsplit" })
   H.assert_eq(#spaces.main_windows(sp.tabpage), 2, "explicit vsplit created 2nd pane")
+  sidebar.render()
+  local s1_split_line = vim.api.nvim_buf_get_lines(sbuf, s1_row - 1, s1_row, false)[1]
+  local s2_split_line = vim.api.nvim_buf_get_lines(sbuf, s2_row - 1, s2_row, false)[1]
+  H.assert_contains(s1_split_line, "│", "visible split sibling s1 has solid │ rail")
+  H.assert_contains(s2_split_line, "┃", "focused split pane s2 has thick ┃ rail")
+
+  -- Switching to a second Space shows background Space's open splits with dashed ┆ rail
+  local sp_other = spaces.create_space("other-sp", env4.space_b)
+  local s_other = terminal.start_session({ space = sp_other, provider = "agy" })
+  spaces.switch_space(sp_other.id)
+  sidebar.render()
+  local sp_bg_row, sp_act_row, s1_bg_row, s2_bg_row, so_row
+  for idx, item in ipairs(sidebar.row_meta_snapshot()) do
+    if item.kind == "space" and item.id == sp.id then sp_bg_row = idx end
+    if item.kind == "space" and item.id == sp_other.id then sp_act_row = idx end
+    if item.kind == "session" and item.id == s1.id then s1_bg_row = idx end
+    if item.kind == "session" and item.id == s2.id then s2_bg_row = idx end
+    if item.kind == "session" and item.id == s_other.id then so_row = idx end
+  end
+  local bg_lines = vim.api.nvim_buf_get_lines(sbuf, 0, -1, false)
+  H.assert_not_contains(bg_lines[sp_bg_row], "▌", "inactive Space header has no ▌ bar")
+  H.assert_contains(bg_lines[sp_act_row], "▌", "active other Space header has ▌ bar")
+  H.assert_contains(bg_lines[s1_bg_row], "┆", "background Space split s1 shows dashed ┆")
+  H.assert_contains(bg_lines[s2_bg_row], "┆", "background Space split s2 shows dashed ┆")
+  H.assert_contains(bg_lines[so_row], "┃", "active other Space focused session shows ┃")
+  spaces.switch_space(sp.id)
+  sidebar.render()
+  local so_back_row
+  for idx, item in ipairs(sidebar.row_meta_snapshot()) do
+    if item.kind == "session" and item.id == s_other.id then so_back_row = idx end
+  end
+  local so_back_line = vim.api.nvim_buf_get_lines(sbuf, so_back_row - 1, so_back_row, false)[1]
+  H.assert_not_contains(so_back_line, "┆", "single-pane background Space does not show dashed ┆")
+  actions.open_session(s2.id)
   local w_s2 = spaces.find_win_with_buf(sp.tabpage, s2.bufnr)
   local w_s1 = spaces.find_win_with_buf(sp.tabpage, s1.bufnr)
   H.assert_true(w_s1 ~= nil and w_s2 ~= nil, "both sessions visible")
@@ -1461,6 +1512,250 @@ H.test("compact 4-column icon rail toggles via brand «/», shows Spaces+Agents+
   H.assert_eq(store.state.sidebar_width, 36, "expand intermediate w=16 frame did not overwrite sidebar_width")
   H.assert_true(vim.wait(300, function() return vim.g.minianimate_disable == true end, 15), "prior minianimate_disable=true preserved")
   vim.g.minianimate_disable = orig_ma
+  sidebar.close()
+end)
+
+H.test("new_space and set_space_dir use fast git-aware directory picker with custom-path fallback", function()
+  local config = require("womni.config")
+  local env_dp = H.new_temp_env()
+  H.setup_fresh_womni(env_dp)
+  local root = vim.fs.joinpath(env_dp.base, "devroot")
+  local repo_a = vim.fs.joinpath(root, "repo-a")
+  local repo_a_src = vim.fs.joinpath(repo_a, "src", "deep")
+  local group_dir = vim.fs.joinpath(root, "group")
+  local repo_b = vim.fs.joinpath(group_dir, "repo-b")
+  local node_pkg = vim.fs.joinpath(root, "node_modules", "pkg")
+  local hidden_dir = vim.fs.joinpath(root, ".hidden")
+  local custom_dir = vim.fs.joinpath(env_dp.base, "custom-proj")
+  for _, d in ipairs({ repo_a_src, vim.fs.joinpath(repo_a, ".git"), vim.fs.joinpath(repo_b, ".git"), node_pkg, hidden_dir, custom_dir }) do
+    vim.fn.mkdir(d, "p")
+  end
+
+  config.setup(vim.tbl_deep_extend("force", config.get(), { space_roots = { root } }))
+  local found = actions.discover_space_dirs({ default_dir = env_dp.space_a })
+  local by_path = {}
+  for _, item in ipairs(found) do
+    by_path[item.path] = item
+  end
+  H.assert_true(by_path[repo_a] ~= nil and by_path[repo_a].is_git, "repo-a discovered as git repo")
+  H.assert_true(by_path[repo_b] ~= nil and by_path[repo_b].is_git, "nested group/repo-b discovered as git repo")
+  H.assert_true(by_path[vim.fs.joinpath(repo_a, "src")] == nil, "stopped descending inside git repo-a")
+  H.assert_true(by_path[repo_a_src] == nil, "deep dir inside git repo excluded")
+  H.assert_true(by_path[node_pkg] == nil, "node_modules skipped")
+  H.assert_true(by_path[hidden_dir] == nil, "hidden dotdir skipped")
+
+  local orig_select = vim.ui.select
+  local orig_input = vim.ui.input
+  local ok_t, err_t = pcall(function()
+    -- 1. Interactive new_space picks repo-a and pre-fills basename "repo-a"
+    local seen_default = nil
+    vim.ui.select = function(items, _opts, cb)
+      for _, it in ipairs(items) do
+        if it.path == repo_a then
+          cb(it)
+          return
+        end
+      end
+      cb(nil)
+    end
+    vim.ui.input = function(opts, cb)
+      seen_default = opts.default
+      cb(opts.default)
+    end
+    actions.new_space()
+    H.assert_eq(seen_default, "repo-a", "Space name pre-filled with basename")
+    local sp_a = store.get_space_by_name("repo-a")
+    H.assert_true(sp_a ~= nil and sp_a.dir == repo_a, "Space created at picked git repo")
+
+    -- 2. Selecting [Type custom path...] falls back to vim.ui.input
+    local input_calls = 0
+    vim.ui.select = function(items, _opts, cb)
+      cb(items[#items])
+    end
+    vim.ui.input = function(_opts, cb)
+      input_calls = input_calls + 1
+      if input_calls == 1 then
+        cb(custom_dir)
+      else
+        cb("my-custom")
+      end
+    end
+    actions.new_space()
+    local sp_c = store.get_space_by_name("my-custom")
+    H.assert_true(sp_c ~= nil and sp_c.dir == custom_dir, "custom path fallback created Space")
+
+    -- 3. Interactive set_space_dir picks repo-b via vim.ui.select
+    vim.ui.select = function(items, _opts, cb)
+      for _, it in ipairs(items) do
+        if it.path == repo_b then
+          cb(it)
+          return
+        end
+      end
+      cb(nil)
+    end
+    actions.set_space_dir(sp_c.id)
+    H.assert_eq(sp_c.dir, repo_b, "set_space_dir updated Space directory via picker")
+  end)
+  vim.ui.select = orig_select
+  vim.ui.input = orig_input
+  if not ok_t then
+    error(err_t, 0)
+  end
+end)
+
+H.test("review fixes: picker trailing spaces, configured git root, symlink Space labels, and single active Space", function()
+  local config = require("womni.config")
+  local env_rf = H.new_temp_env()
+  H.setup_fresh_womni(env_rf)
+
+  local root = vim.fs.joinpath(env_rf.base, "rfroot")
+  local foo = vim.fs.joinpath(root, "foo")
+  local foo_space = vim.fs.joinpath(root, "foo ")
+  local real_repo = vim.fs.joinpath(root, "zzz-real")
+  local alias_repo = vim.fs.joinpath(root, "aaa-alias")
+  local git_root = vim.fs.joinpath(env_rf.base, "single-git-root")
+  local git_root_sub = vim.fs.joinpath(git_root, "sub")
+  for _, d in ipairs({ foo, foo_space, vim.fs.joinpath(real_repo, ".git"), git_root_sub, vim.fs.joinpath(git_root, ".git") }) do
+    vim.fn.mkdir(d, "p")
+  end
+  local ok_link, link_err = vim.uv.fs_symlink(real_repo, alias_repo, { dir = true })
+  H.assert_true(ok_link == true, "created symlink alias: " .. tostring(link_err))
+
+  -- 1. Configured Git root is listed itself without descending into subdirs
+  config.setup(vim.tbl_deep_extend("force", config.get(), { space_roots = { git_root } }))
+  local root_found = actions.discover_space_dirs({ default_dir = env_rf.space_a })
+  local root_by_path = {}
+  for _, it in ipairs(root_found) do
+    root_by_path[it.path] = it
+  end
+  H.assert_true(root_by_path[git_root] ~= nil and root_by_path[git_root].is_git, "configured git root included as git candidate")
+  H.assert_true(root_by_path[git_root_sub] == nil, "did not descend into configured git root")
+
+  -- 2. Symlink alias preserves existing Space label regardless of which path is discovered first
+  config.setup(vim.tbl_deep_extend("force", config.get(), { space_roots = { root } }))
+  local sp_real = spaces.create_space("real-space", real_repo)
+  local found_alias = actions.discover_space_dirs({ default_dir = env_rf.space_a })
+  local real_entry = nil
+  for _, it in ipairs(found_alias) do
+    if it.path == alias_repo or it.path == real_repo then
+      real_entry = it
+      break
+    end
+  end
+  H.assert_true(real_entry ~= nil, "repo discovered via real path or alias")
+  H.assert_eq(real_entry.existing_space, "real-space", "existing Space label preserved across symlink alias")
+
+  -- Reverse case: Space saved under symlink alias, real path matched by realpath
+  sp_real.dir = alias_repo
+  local found_rev = actions.discover_space_dirs({ default_dir = env_rf.space_a })
+  local rev_entry = nil
+  for _, it in ipairs(found_rev) do
+    if it.path == alias_repo or it.path == real_repo then
+      rev_entry = it
+      break
+    end
+  end
+  H.assert_true(rev_entry ~= nil, "repo discovered in reverse symlink case")
+  H.assert_eq(rev_entry.existing_space, "real-space", "existing Space label preserved when saved path is symlink")
+
+  -- Both symlink and real path saved as separate Spaces: exact path match wins over realpath
+  spaces.create_space("exact-real-space", real_repo)
+  local found_both = actions.discover_space_dirs({ default_dir = real_repo })
+  local exact_entry = nil
+  for _, it in ipairs(found_both) do
+    if it.path == real_repo then
+      exact_entry = it
+      break
+    end
+  end
+  H.assert_true(exact_entry ~= nil, "real_repo discovered when default_dir is real_repo")
+  H.assert_eq(exact_entry.existing_space, "exact-real-space", "exact path Space name wins over symlink Space name")
+
+  -- 3. Sibling dirs "foo" and "foo ": picker preserves trailing space verbatim
+  local orig_select = vim.ui.select
+  local orig_input = vim.ui.input
+  local ok_p, err_p = pcall(function()
+    vim.ui.select = function(items, _opts, cb)
+      for _, it in ipairs(items) do
+        if it.path == foo_space then
+          cb(it)
+          return
+        end
+      end
+      cb(nil)
+    end
+    vim.ui.input = function(_opts, cb)
+      cb("foo-trailing")
+    end
+    actions.new_space()
+    local sp_trail = store.get_space_by_name("foo-trailing")
+    H.assert_true(sp_trail ~= nil, "new_space created foo-trailing")
+    H.assert_eq(sp_trail.dir, foo_space, "new_space preserved trailing space from picker")
+
+    local sp_other = spaces.create_space("other-sp", foo)
+    actions.set_space_dir(sp_other.id)
+    H.assert_eq(sp_other.dir, foo_space, "set_space_dir preserved trailing space from picker")
+  end)
+  vim.ui.select = orig_select
+  vim.ui.input = orig_input
+  if not ok_p then
+    error(err_p, 0)
+  end
+
+  -- 4. Single active Space marker even when store.state.active_space_id points elsewhere
+  local sp1 = spaces.create_space("act-one", env_rf.space_a)
+  local sp2 = spaces.create_space("act-two", env_rf.space_b)
+  spaces.switch_space(sp1.id)
+  store.state.active_space_id = sp2.id
+  store.state.sidebar_view = "spaces"
+  store.state.sidebar_compact = false
+  sidebar.open()
+  sidebar.render()
+  local buf = sidebar.get_bufnr()
+  local lines = vim.api.nvim_buf_get_lines(buf, 0, -1, false)
+  local active_rows = {}
+  for _, line in ipairs(lines) do
+    if vim.startswith(line, "▌") then
+      table.insert(active_rows, line)
+    end
+  end
+  H.assert_eq(#active_rows, 1, "exactly one Space row has ▌ active marker")
+  H.assert_contains(active_rows[1], "act-one", "current tab Space gets the single ▌ active marker")
+
+  -- Compact view also highlights only the single locally-active Space
+  store.state.sidebar_compact = true
+  sidebar.render()
+  local ns = vim.api.nvim_create_namespace("womni_sidebar")
+  local snap = sidebar.row_meta_snapshot()
+  local compact_active = {}
+  for idx, m in ipairs(snap) do
+    if m.kind == "space" then
+      local ems = vim.api.nvim_buf_get_extmarks(buf, ns, { idx - 1, 0 }, { idx - 1, -1 }, { details = true })
+      for _, em in ipairs(ems) do
+        if em[4] and em[4].hl_group == "WomniVisible" then
+          table.insert(compact_active, m.id)
+        end
+      end
+    end
+  end
+  -- Fallback: check buffer highlights via inspect_pos if extmarks not used
+  if #compact_active == 0 then
+    local vis_id = vim.api.nvim_get_hl_id_by_name("WomniVisible")
+    for idx, m in ipairs(snap) do
+      if m.kind == "space" then
+        local info = vim.inspect_pos(buf, idx - 1, 0)
+        for _, ex in ipairs(info.extmarks or {}) do
+          if ex.hl_group == "WomniVisible" or ex.hl_group_link == "WomniVisible" or ex.hl_id == vis_id then
+            table.insert(compact_active, m.id)
+            break
+          end
+        end
+      end
+    end
+  end
+  H.assert_eq(#compact_active, 1, "compact view highlights exactly one active Space")
+  H.assert_eq(compact_active[1], sp1.id, "compact view highlights current tab Space")
   sidebar.close()
 end)
 

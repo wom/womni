@@ -328,7 +328,41 @@ local function visible_session_map()
       end
     end
   end
+  for _, tab in ipairs(vim.api.nvim_list_tabpages()) do
+    if tab ~= cur_tab and vim.api.nvim_tabpage_is_valid(tab) then
+      local tab_sids = {}
+      local seen = {}
+      for _, w in ipairs(vim.api.nvim_tabpage_list_wins(tab)) do
+        if vim.api.nvim_win_is_valid(w) and not M.is_sidebar_win(w) and not is_floating(w) then
+          local buf = vim.api.nvim_win_get_buf(w)
+          local sess = store.get_session_by_bufnr(buf)
+          if sess and not seen[sess.id] then
+            seen[sess.id] = true
+            table.insert(tab_sids, sess.id)
+          end
+        end
+      end
+      if #tab_sids >= 2 then
+        for _, sid in ipairs(tab_sids) do
+          if map[sid] == nil then
+            map[sid] = "bg_visible"
+          end
+        end
+      end
+    end
+  end
   return map
+end
+
+local function visibility_rail(vstate)
+  if vstate == "focused" then
+    return "┃ ", "WomniVisible", true
+  elseif vstate == "visible" then
+    return "│ ", "WomniVisible", false
+  elseif vstate == "bg_visible" then
+    return "┆ ", "WomniDim", false
+  end
+  return "  ", nil, false
 end
 
 local function collect_matched_agents()
@@ -581,18 +615,19 @@ local function append_agents_body(lines, meta, extmarks, highlights, width, now_
           local max_left = math.max(8, width - vim.fn.strdisplaywidth(right_txt) - 6)
           local title = M.row_title(sess)
           local vstate = vis[sess.id]
-          local prefix = (vstate == "focused") and "▸ " or ((vstate == "visible") and "· " or "  ")
+          local prefix, rail_hl, is_focused = visibility_rail(vstate)
           local left_raw = string.format("%s %s · %s", pmeta.icon, sp_name, title)
           local left = prefix .. util.truncate_display(left_raw, max_left)
           table.insert(lines, left)
           table.insert(meta, { kind = "session", key = key_prefix .. "session:" .. sess.id, id = sess.id })
-          if vstate then
-            table.insert(highlights, { line = #lines - 1, col = 0, end_col = #prefix, hl = "WomniVisible" })
+          if rail_hl then
+            table.insert(highlights, { line = #lines - 1, col = 0, end_col = #prefix, hl = rail_hl })
           end
           table.insert(extmarks, {
             line = #lines - 1,
             virt_text = { { right_txt, ghl } },
             virt_text_pos = "right_align",
+            line_hl_group = is_focused and "WomniFocusedRow" or nil,
           })
         end
       end
@@ -751,6 +786,8 @@ local function build_spaces_lines(width, now_ts, win_height)
     table.insert(highlights, { line = #lines - 1, col = 0, end_col = #empty, hl = "WomniAction" })
   else
     local ordered = ordered_spaces()
+    local active_sp = store.get_active_space()
+    local active_space_id = active_sp and active_sp.id or nil
 
     for _, entry in ipairs(ordered) do
       local sp = entry.space
@@ -761,7 +798,9 @@ local function build_spaces_lines(width, now_ts, win_height)
       local counts = M.space_counts(sp.id)
       local summary = format_space_summary(counts)
       local git_badge = git.format_badge(git.get_status(sp.dir))
-      local line_raw = string.format("%s%s %s", indent, arrow, sp.name)
+      local is_active_space = (active_space_id ~= nil and sp.id == active_space_id)
+      local sp_marker = is_active_space and "▌" or " "
+      local line_raw = string.format("%s%s%s %s", sp_marker, indent, arrow, sp.name)
       if git_badge ~= "" then
         line_raw = line_raw .. " " .. git_badge
       end
@@ -770,15 +809,18 @@ local function build_spaces_lines(width, now_ts, win_height)
       end
       local max_sp_width = math.max(8, width - 5)
       local line = util.truncate_display(line_raw, max_sp_width)
-      local hl = "WomniSpaceName"
+      local hl = is_active_space and "WomniSpaceName" or "WomniSpaceInactive"
       if counts.needs_you > 0 then
         hl = "WomniNeedsYou"
       end
       local add_start = math.max(4, width - 2)
-      local arrow_end_col = vim.fn.strdisplaywidth(indent .. arrow) + 1
+      local arrow_end_col = vim.fn.strdisplaywidth(sp_marker .. indent .. arrow) + 1
       table.insert(lines, line)
       table.insert(meta, { kind = "space", key = "space:" .. sp.id, id = sp.id, add_cols = { add_start, width }, arrow_end_col = arrow_end_col })
-      table.insert(highlights, { line = #lines - 1, col = 0, end_col = #line, hl = hl })
+      if is_active_space then
+        table.insert(highlights, { line = #lines - 1, col = 0, end_col = #sp_marker, hl = "WomniVisible" })
+      end
+      table.insert(highlights, { line = #lines - 1, col = #sp_marker, end_col = #line, hl = hl })
       table.insert(extmarks, {
         line = #lines - 1,
         virt_text = { { "[+]", "WomniAction" } },
@@ -810,19 +852,21 @@ local function build_spaces_lines(width, now_ts, win_height)
           local right_txt = string.format("%s %s", age, glyph)
           local max_left = math.max(8, width - vim.fn.strdisplaywidth(right_txt) - 6 - (is_child and 2 or 0))
           local vstate = vis[sess.id]
-          local base_pad = is_child and "    " or "  "
-          local prefix = (vstate == "focused") and (base_pad .. "▸ ") or ((vstate == "visible") and (base_pad .. "· ") or (base_pad .. "  "))
+          local base_pad = is_child and (" " .. string.rep("  ", depth)) or " "
+          local rail, rail_hl, is_focused = visibility_rail(vstate)
+          local prefix = base_pad .. rail
           local left_raw = string.format("%s %s%s", pmeta.icon, title, suffix)
           local left = prefix .. util.truncate_display(left_raw, max_left)
           table.insert(lines, left)
           table.insert(meta, { kind = "session", key = "session:" .. sess.id, id = sess.id })
-          if vstate then
-            table.insert(highlights, { line = #lines - 1, col = 0, end_col = #prefix, hl = "WomniVisible" })
+          if rail_hl then
+            table.insert(highlights, { line = #lines - 1, col = 0, end_col = #prefix, hl = rail_hl })
           end
           table.insert(extmarks, {
             line = #lines - 1,
             virt_text = { { right_txt, ghl } },
             virt_text_pos = "right_align",
+            line_hl_group = is_focused and "WomniFocusedRow" or nil,
           })
         end
       end
@@ -929,7 +973,12 @@ local function build_spaces_lines(width, now_ts, win_height)
     table.insert(highlights, { line = h.line + base_offset, col = h.col, end_col = h.end_col, hl = h.hl })
   end
   for _, em in ipairs(b_extmarks) do
-    table.insert(extmarks, { line = em.line + base_offset, virt_text = em.virt_text, virt_text_pos = em.virt_text_pos })
+    table.insert(extmarks, {
+      line = em.line + base_offset,
+      virt_text = em.virt_text,
+      virt_text_pos = em.virt_text_pos,
+      line_hl_group = em.line_hl_group,
+    })
   end
 
   local tail = math.max(0, bottom_slot - bottom_count)
@@ -998,6 +1047,8 @@ local function build_compact_lines(width, _now_ts, win_height)
     table.insert(meta, { kind = "new_space_action", key = "action:new_space" })
     table.insert(highlights, { line = empty_idx, col = 0, end_col = #empty, hl = "WomniAction" })
   else
+    local active_sp = store.get_active_space()
+    local active_space_id = active_sp and active_sp.id or nil
     for idx, entry in ipairs(ordered) do
       local sp = entry.space
       local num_lbl = (idx <= 9) and tostring(idx) or "·"
@@ -1008,7 +1059,7 @@ local function build_compact_lines(width, _now_ts, win_height)
       local num_hl = "WomniDim"
       if counts.needs_you > 0 then
         num_hl = "WomniNeedsYou"
-      elseif sp.id == store.state.active_space_id then
+      elseif active_space_id ~= nil and sp.id == active_space_id then
         num_hl = "WomniVisible"
       end
       table.insert(lines, line)
@@ -1033,6 +1084,7 @@ local function build_compact_lines(width, _now_ts, win_height)
 
   local b_lines = {}
   local b_meta = {}
+  local b_extmarks = {}
   local b_highlights = {}
 
   if n_needs > 0 then
@@ -1080,6 +1132,9 @@ local function build_compact_lines(width, _now_ts, win_height)
     table.insert(b_meta, { kind = "session", key = "agent_pane:session:" .. sess.id, id = sess.id })
     table.insert(b_highlights, { line = b_idx, col = 0, end_col = #pmeta.icon, hl = icon_hl })
     table.insert(b_highlights, { line = b_idx, col = #pmeta.icon + 1, end_col = #line, hl = ghl })
+    if vstate == "focused" then
+      table.insert(b_extmarks, { line = b_idx, line_hl_group = "WomniFocusedRow" })
+    end
   end
 
   local wh = math.max(1, win_height or 24)
@@ -1108,6 +1163,9 @@ local function build_compact_lines(width, _now_ts, win_height)
   end
   for _, h in ipairs(b_highlights) do
     table.insert(highlights, { line = h.line + base_offset, col = h.col, end_col = h.end_col, hl = h.hl })
+  end
+  for _, em in ipairs(b_extmarks) do
+    table.insert(extmarks, { line = em.line + base_offset, line_hl_group = em.line_hl_group })
   end
 
   local tail = math.max(0, bottom_slot - bottom_count)
@@ -1649,10 +1707,15 @@ function M.render()
     pcall(vim.api.nvim_buf_add_highlight, buf, ns, h.hl, h.line, h.col, h.end_col)
   end
   for _, em in ipairs(extmarks) do
-    pcall(vim.api.nvim_buf_set_extmark, buf, ns, em.line, 0, {
-      virt_text = em.virt_text,
-      virt_text_pos = em.virt_text_pos,
-    })
+    local em_opts = {}
+    if em.virt_text then
+      em_opts.virt_text = em.virt_text
+      em_opts.virt_text_pos = em.virt_text_pos
+    end
+    if em.line_hl_group then
+      em_opts.line_hl_group = em.line_hl_group
+    end
+    pcall(vim.api.nvim_buf_set_extmark, buf, ns, em.line, 0, em_opts)
   end
 
   -- Restore selected row by stable key WITHOUT stealing keyboard focus
