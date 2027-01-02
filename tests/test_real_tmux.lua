@@ -14,11 +14,12 @@ end
 
 local env = H.new_temp_env()
 local sock = "womni-real-test-" .. tostring(vim.fn.getpid())
+local restart_socket = sock .. "-restart"
 local bin = config.get().tmux_bin or "tmux"
 
-local function kill_test_server()
+local function kill_test_server(socket)
   pcall(function()
-    vim.system({ bin, "-L", sock, "kill-server" }):wait()
+    vim.system({ bin, "-L", socket, "kill-server" }):wait()
   end)
 end
 
@@ -160,9 +161,22 @@ local ok_all, err_all = pcall(function()
     H.assert_true(sole_stop_ok, "sole local client stop succeeded: " .. tostring(sole_err))
     H.assert_true(store.get_session(sess.id).status == "stopped")
   end)
+
+  H.test("real tmux: a fresh Neovim reconnects to the same running shell", function()
+    local test_file = debug.getinfo(1, "S").source:sub(2)
+    local fixture = vim.fs.joinpath(vim.fs.dirname(test_file), "fixtures", "restart_session.lua")
+    for _, phase in ipairs({ "start", "reconnect" }) do
+      local result = vim.system({
+        vim.v.progpath, "--headless", "-u", "NONE", "-i", "NONE", "-l", fixture,
+        phase, env.base, restart_socket,
+      }, { text = true, timeout = 20000 }):wait()
+      H.assert_eq(result.code, 0, phase .. " subprocess output:\n" .. result.stderr .. result.stdout)
+    end
+  end)
 end)
 
-kill_test_server()
+kill_test_server(sock)
+kill_test_server(restart_socket)
 if not ok_all then
   error(err_all, 0)
 end

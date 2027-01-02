@@ -14,6 +14,42 @@ defaults:
     shell: bash
 
 jobs:
+  lint:
+    name: Lint
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install linters
+        working-directory: ${{ runner.temp }}
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends lua-check python3-venv shellcheck
+          python3 -m venv "$RUNNER_TEMP/ruff"
+          "$RUNNER_TEMP/ruff/bin/python" -m pip install 'ruff==0.12.3'
+
+          archive=actionlint_1.7.12_linux_amd64.tar.gz
+          curl --fail --silent --show-error --location --retry 3 --output "$archive" \
+            "https://github.com/rhysd/actionlint/releases/download/v1.7.12/$archive"
+          printf '%s  %s\n' 8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8 "$archive" | sha256sum --check
+          tar -xzf "$archive" actionlint
+          printf '%s\n' "$RUNNER_TEMP" "$RUNNER_TEMP/ruff/bin" >> "$GITHUB_PATH"
+
+      - name: Lint Lua
+        run: luacheck lua plugin tests --no-config --std luajit --globals vim --only 1
+
+      - name: Lint Python
+        run: ruff check --no-cache bin/womni-report
+
+      - name: Lint workflows and shell scripts
+        run: |
+          actionlint -shellcheck shellcheck
+          shellcheck tests/run.sh
+
   test:
     name: Tests (${{ matrix.neovim.name }})
     runs-on: ubuntu-24.04
