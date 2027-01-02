@@ -913,7 +913,7 @@ local function build_spaces_lines(width, now_ts, win_height)
   local arrow = effective_collapsed and (icons.collapsed or "▸") or (icons.expanded or "▾")
   local section_hdr = string.format("%s Agents %d", arrow, #matched_agents)
   table.insert(b_lines, section_hdr)
-  table.insert(b_meta, { kind = "agents_section", key = "section:agents" })
+  table.insert(b_meta, { kind = "agents_section", key = "section:agents", has_agents = has_agents })
   table.insert(b_highlights, { line = 0, col = 0, end_col = #section_hdr, hl = has_agents and "WomniHeader" or "WomniDim" })
 
   if effective_collapsed then
@@ -1230,7 +1230,7 @@ function M.has_clickable_row(line, col)
     or item.kind == "session"
     or item.kind == "space"
     or item.kind == "new_space_action"
-    or item.kind == "agents_section"
+    or (item.kind == "agents_section" and item.has_agents ~= false)
     or item.kind == "unmatched_item"
     or item.kind == "unmatched_group"
     or item.kind == "status_group"
@@ -1341,6 +1341,9 @@ function M.activate_line(win, line, col, opts)
       return true
     end
   elseif item.kind == "agents_section" then
+    if item.has_agents == false then
+      return false
+    end
     store.state.agents_section_collapsed = not store.state.agents_section_collapsed
     store.save()
     M.render()
@@ -1403,9 +1406,11 @@ local function setup_keymaps(buf)
         M.render()
       end
     elseif item.kind == "agents_section" then
-      store.state.agents_section_collapsed = not store.state.agents_section_collapsed
-      store.save()
-      M.render()
+      if item.has_agents ~= false then
+        store.state.agents_section_collapsed = not store.state.agents_section_collapsed
+        store.save()
+        M.render()
+      end
     elseif item.kind == "unmatched_group" then
       store.state.unmatched_collapsed = not store.state.unmatched_collapsed
       store.save()

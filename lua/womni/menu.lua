@@ -483,7 +483,7 @@ function M.open_context(item, opts)
         end,
       })
       table.insert(entries, { sep = true })
-    elseif item.kind == "agents_section" then
+    elseif item.kind == "agents_section" and item.has_agents ~= false then
       local collapsed = store.state.agents_section_collapsed == true
       table.insert(entries, {
         key = "z",

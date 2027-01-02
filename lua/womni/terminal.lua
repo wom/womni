@@ -701,12 +701,31 @@ function M.forget_session(sess)
     return false, "cannot forget a running session; stop it first"
   end
   providers.on_session_stopped(sess)
-  if sess.placeholder_bufnr and vim.api.nvim_buf_is_valid(sess.placeholder_bufnr) then
-    pcall(vim.api.nvim_buf_delete, sess.placeholder_bufnr, { force = true })
-  end
   local sp = store.get_space(sess.space_id)
+  local ph_buf = sess.placeholder_bufnr
+  local ph_wins = (ph_buf and vim.api.nvim_buf_is_valid(ph_buf)) and vim.fn.win_findbuf(ph_buf) or {}
+  local had_placeholder_win = false
+  if sp and sp.tabpage and vim.api.nvim_tabpage_is_valid(sp.tabpage) then
+    for _, w in ipairs(ph_wins) do
+      if vim.api.nvim_win_is_valid(w) and vim.api.nvim_win_get_tabpage(w) == sp.tabpage then
+        had_placeholder_win = true
+        break
+      end
+    end
+  end
+  if ph_buf and vim.api.nvim_buf_is_valid(ph_buf) then
+    pcall(vim.api.nvim_buf_delete, ph_buf, { force = true })
+    for _, w in ipairs(ph_wins) do
+      if vim.api.nvim_win_is_valid(w) and vim.api.nvim_win_get_buf(w) ~= ph_buf then
+        spaces.reset_win_opts(w)
+      end
+    end
+  end
   if sp then
     spaces.remove_session_from_layout(sp, sess.id)
+    if had_placeholder_win and sp.tabpage and vim.api.nvim_tabpage_is_valid(sp.tabpage) then
+      spaces.ensure_inline_splash(sp.tabpage)
+    end
   end
   store.remove_session(sess.id)
   local ok_save, save_err = store.save()

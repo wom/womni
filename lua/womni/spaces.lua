@@ -73,42 +73,6 @@ function M.is_floating_win(win)
   return cfg and cfg.relative and cfg.relative ~= ""
 end
 
-local AUX_FILETYPES = {
-  ["neo-tree"] = true,
-  ["neo-tree-popup"] = true,
-  NvimTree = true,
-  CHADTree = true,
-  nerdtree = true,
-  snacks_picker_list = true,
-  snacks_explorer = true,
-  oil = true,
-  qf = true,
-  help = true,
-  trouble = true,
-  Trouble = true,
-  aerial = true,
-  Outline = true,
-  ["symbols-outline"] = true,
-  undotree = true,
-  diff = true,
-  fugitive = true,
-  fugitiveblame = true,
-  ["gitsigns-blame"] = true,
-  toggleterm = true,
-  dapui_scopes = true,
-  dapui_breakpoints = true,
-  dapui_stacks = true,
-  dapui_watches = true,
-  ["dap-repl"] = true,
-  dapui_console = true,
-  ["neotest-summary"] = true,
-  ["neotest-output-panel"] = true,
-  spectre_panel = true,
-  ["grug-far"] = true,
-  notify = true,
-  noice = true,
-}
-
 local function is_dashboard_ft(ft)
   return ft == "snacks_dashboard" or ft == "alpha" or ft == "dashboard" or ft == "ministarter"
 end
@@ -139,18 +103,21 @@ function M.is_aux_win(win)
   if is_dashboard_ft(ft) then
     return false
   end
-  if AUX_FILETYPES[ft] then
-    return true
-  end
   local bt = vim.bo[buf].buftype
   if bt == "quickfix" or bt == "help" or bt == "prompt" then
     return true
   end
-  if (bt == "nofile" or bt == "nowrite") and ft ~= "" then
-    local ok_fw, fw = pcall(function() return vim.wo[win].winfixwidth end)
-    local ok_fh, fh = pcall(function() return vim.wo[win].winfixheight end)
-    if (ok_fw and fw) or (ok_fh and fh) then
+  if bt == "nofile" or bt == "nowrite" then
+    local ok_fb, fb = pcall(function() return vim.wo[win].winfixbuf end)
+    if ok_fb and fb then
       return true
+    end
+    if ft ~= "" then
+      local ok_fw, fw = pcall(function() return vim.wo[win].winfixwidth end)
+      local ok_fh, fh = pcall(function() return vim.wo[win].winfixheight end)
+      if (ok_fw and fw) or (ok_fh and fh) then
+        return true
+      end
     end
   end
   return false
@@ -231,6 +198,8 @@ local function reset_main_win_opts(win)
   pcall(function() vim.wo[win][0].winbar = "" end)
 end
 
+M.reset_win_opts = reset_main_win_opts
+
 local function unlist_if_empty_unnamed(buf)
   if not buf or not vim.api.nvim_buf_is_valid(buf) then
     return
@@ -308,9 +277,24 @@ function M.get_or_create_placeholder(sess)
   vim.api.nvim_create_autocmd("BufWinLeave", {
     buffer = buf,
     callback = function()
-      local win = vim.api.nvim_get_current_win()
-      if vim.api.nvim_win_is_valid(win) and vim.api.nvim_win_get_buf(win) == buf then
-        reset_main_win_opts(win)
+      local cur_win = vim.api.nvim_get_current_win()
+      if vim.api.nvim_win_is_valid(cur_win) and vim.api.nvim_win_get_buf(cur_win) == buf then
+        reset_main_win_opts(cur_win)
+      else
+        local wins = vim.fn.win_findbuf(buf)
+        if #wins == 1 then
+          if vim.api.nvim_win_is_valid(wins[1]) then
+            reset_main_win_opts(wins[1])
+          end
+        elseif #wins > 1 then
+          vim.schedule(function()
+            for _, w in ipairs(wins) do
+              if vim.api.nvim_win_is_valid(w) and vim.api.nvim_win_get_buf(w) ~= buf then
+                reset_main_win_opts(w)
+              end
+            end
+          end)
+        end
       end
     end,
   })
@@ -958,7 +942,7 @@ function M.switch_space(space_id, opts)
     sidebar_sync_fn(tab)
   end
   if opts.focus_last ~= false then
-    if space.last_win and vim.api.nvim_win_is_valid(space.last_win) and not M.is_sidebar_win(space.last_win) then
+    if space.last_win and vim.api.nvim_win_is_valid(space.last_win) and not M.is_sidebar_win(space.last_win) and not M.is_aux_win(space.last_win) then
       vim.api.nvim_set_current_win(space.last_win)
     else
       local mains = M.main_windows(tab)
@@ -1224,6 +1208,7 @@ function M.toggle_zoom(space, target_win)
     and vim.api.nvim_win_get_tabpage(target_win) == space.tabpage
     and not M.is_sidebar_win(target_win)
     and not M.is_floating_win(target_win)
+    and not M.is_aux_win(target_win)
   then
     win = target_win
   elseif space.last_win
@@ -1231,6 +1216,7 @@ function M.toggle_zoom(space, target_win)
     and vim.api.nvim_win_get_tabpage(space.last_win) == space.tabpage
     and not M.is_sidebar_win(space.last_win)
     and not M.is_floating_win(space.last_win)
+    and not M.is_aux_win(space.last_win)
   then
     win = space.last_win
   end
@@ -1275,6 +1261,7 @@ function M.close_pane(space, target_win)
     and vim.api.nvim_win_is_valid(target_win)
     and not M.is_sidebar_win(target_win)
     and not M.is_floating_win(target_win)
+    and not M.is_aux_win(target_win)
   then
     win = target_win
   elseif space and space.last_win
@@ -1282,6 +1269,7 @@ function M.close_pane(space, target_win)
     and vim.api.nvim_win_get_tabpage(space.last_win) == tab
     and not M.is_sidebar_win(space.last_win)
     and not M.is_floating_win(space.last_win)
+    and not M.is_aux_win(space.last_win)
   then
     win = space.last_win
   end

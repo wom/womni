@@ -1891,7 +1891,84 @@ H.test("splash key grid aligns both columns straight and aux sidebars like neo-t
   local snap = spaces.snapshot_layout(sp)
   H.assert_eq(snap.type, "leaf", "neo-tree excluded from snapshot_layout")
   H.assert_eq(snap.pane.kind, "file", "real file leaf preserved in snapshot_layout")
+
+  -- toggle_zoom and close_pane must ignore aux windows (neo-tree stays intact)
+  local zoomed_ok, zoomed_err = spaces.toggle_zoom(sp, nt_win)
+  H.assert_false(zoomed_ok, "toggle_zoom ignores aux window when only one real main pane exists: " .. tostring(zoomed_err))
+  H.assert_true(vim.api.nvim_win_is_valid(nt_win), "neo-tree window survived toggle_zoom")
+  local close_ok = spaces.close_pane(sp, nt_win)
+  H.assert_true(close_ok, "close_pane acted on real main pane")
+  H.assert_true(vim.api.nvim_win_is_valid(nt_win), "neo-tree window survived close_pane")
+  H.assert_eq(vim.bo[vim.api.nvim_win_get_buf(nt_win)].filetype, "neo-tree", "neo-tree not replaced with splash")
+  H.assert_eq(vim.bo[vim.api.nvim_win_get_buf(after_mains[1])].filetype, "womni_splash", "real main pane switched to splash")
   pcall(vim.api.nvim_win_close, nt_win, true)
+
+  -- oil buffer must NOT be classified as aux even when winfixwidth is set
+  local oil_buf = vim.api.nvim_create_buf(false, true)
+  vim.bo[oil_buf].buftype = "acwrite"
+  vim.bo[oil_buf].filetype = "oil"
+  vim.api.nvim_win_set_buf(after_mains[1], oil_buf)
+  vim.wo[after_mains[1]][0].winfixwidth = true
+  H.assert_false(spaces.is_aux_win(after_mains[1]), "oil (acwrite) with winfixwidth not classified as aux")
+  H.assert_eq(#spaces.main_windows(sp.tabpage), 1, "single-pane oil window stays in main_windows")
+  vim.wo[after_mains[1]][0].winfixwidth = false
+
+  -- non-womni terminal split with winfixheight must NOT be classified as aux
+  vim.cmd("rightbelow split")
+  local term_win = vim.api.nvim_get_current_win()
+  local fake_term = vim.api.nvim_create_buf(false, true)
+  vim.api.nvim_win_set_buf(term_win, fake_term)
+  vim.api.nvim_open_term(fake_term, {})
+  vim.wo[term_win][0].winfixheight = true
+  H.assert_eq(vim.bo[fake_term].buftype, "terminal", "created real non-womni terminal buffer")
+  H.assert_false(spaces.is_aux_win(term_win), "terminal split with winfixheight not classified as aux")
+  pcall(vim.api.nvim_win_close, term_win, true)
+  pcall(vim.api.nvim_buf_delete, fake_term, { force = true })
+
+  -- anonymous nofile scratch buffer (ft == "") with winfixwidth must NOT be classified as aux
+  vim.cmd("rightbelow vsplit")
+  local scr_win = vim.api.nvim_get_current_win()
+  local scr_buf = vim.api.nvim_create_buf(false, true)
+  vim.bo[scr_buf].buftype = "nofile"
+  vim.api.nvim_win_set_buf(scr_win, scr_buf)
+  vim.wo[scr_win][0].winfixwidth = true
+  H.assert_false(spaces.is_aux_win(scr_win), "anonymous nofile scratch with winfixwidth not classified as aux")
+  pcall(vim.api.nvim_win_close, scr_win, true)
+
+  -- nofile panel with winfixbuf IS classified as aux even without winfixwidth/winfixheight
+  if vim.fn.exists("+winfixbuf") == 1 then
+    vim.cmd("topleft vsplit")
+    local fb_win = vim.api.nvim_get_current_win()
+    local fb_buf = vim.api.nvim_create_buf(false, true)
+    vim.bo[fb_buf].buftype = "nofile"
+    vim.api.nvim_win_set_buf(fb_win, fb_buf)
+    vim.wo[fb_win][0].winfixbuf = true
+    H.assert_true(spaces.is_aux_win(fb_win), "nofile panel with winfixbuf classified as aux")
+    pcall(vim.api.nvim_win_close, fb_win, true)
+  end
+
+  -- empty Agents 0 header must not be clickable, right-click toggleable, or flip persisted collapsed state
+  store.state.agents_section_collapsed = false
+  sidebar.open()
+  sidebar.render()
+  local sb_win = sidebar.find_win_in_tab(sp.tabpage)
+  local sb_meta = sidebar.row_meta_snapshot()
+  local empty_sec_row = nil
+  for idx, m in ipairs(sb_meta) do
+    if m.kind == "agents_section" then
+      empty_sec_row = idx
+      break
+    end
+  end
+  H.assert_true(empty_sec_row ~= nil, "empty agents_section row exists")
+  H.assert_false(sidebar.has_clickable_row(empty_sec_row), "empty agents_section is not clickable")
+  H.assert_false(sidebar.activate_line(sb_win, empty_sec_row), "clicking empty agents_section is a no-op")
+  H.assert_false(store.state.agents_section_collapsed, "empty agents_section click did not flip collapsed state")
+  H.assert_true(sidebar.right_click_line(sb_win, empty_sec_row), "right_click_line opens menu on empty agents_section")
+  local empty_mtxt = table.concat(vim.api.nvim_buf_get_lines(vim.api.nvim_get_current_buf(), 0, -1, false), "\n")
+  H.assert_not_contains(empty_mtxt, "Collapse Agents section", "empty agents_section menu omits Collapse")
+  H.assert_not_contains(empty_mtxt, "Expand Agents section", "empty agents_section menu omits Expand")
+  menu.close()
 end)
 
 H.summary("test_spaces_sidebar")

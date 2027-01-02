@@ -479,4 +479,87 @@ H.test("phantom files are not snapshotted, stale entries are pruned on restore, 
   H.assert_contains(txt3, "[f] Forget", "stopped placeholder shows Forget action")
 end)
 
+H.test("forget_session resets placeholder window opts from sidebar and returns sole pane to splash", function()
+  local env_f = H.new_temp_env()
+  H.setup_fresh_womni(env_f)
+  local actions = require("womni.actions")
+  local sidebar = require("womni.sidebar")
+
+  -- Case 1: split with real file + stopped session placeholder, forgotten while focused in sidebar
+  local sp1 = spaces.create_space("forget-split", env_f.space_a)
+  local real_file = vim.fs.joinpath(env_f.space_a, "keep.lua")
+  util.atomic_write_file(real_file, "return 1\n")
+  local fbuf = vim.fn.bufadd(real_file)
+  vim.fn.bufload(fbuf)
+  local w_file = spaces.main_windows(sp1.tabpage)[1]
+  vim.api.nvim_win_set_buf(w_file, fbuf)
+  vim.api.nvim_set_current_win(w_file)
+  vim.cmd("rightbelow vsplit")
+  local w_ph = vim.api.nvim_get_current_win()
+  local s1 = store.add_session({
+    space_id = sp1.id,
+    provider = "codex",
+    cwd = env_f.space_a,
+    native_id = "codex-forget-1",
+    status = "stopped",
+  })
+  local ph1 = spaces.get_or_create_placeholder(s1)
+  vim.api.nvim_win_set_buf(w_ph, ph1)
+  H.assert_eq(vim.wo[w_ph][0].statusline, " ", "placeholder applied blank statusline")
+
+  sidebar.open({ focus = true })
+  local sb_win = sidebar.find_win_in_tab(sp1.tabpage)
+  H.assert_true(sb_win ~= nil and vim.api.nvim_get_current_win() == sb_win, "focused in sidebar")
+  local ok_f1, err_f1 = actions.forget_stopped(s1.id)
+  H.assert_true(ok_f1, "forget_stopped succeeded from sidebar: " .. tostring(err_f1))
+  H.assert_false(vim.api.nvim_win_is_valid(w_ph), "placeholder split closed when its buffer was force-deleted")
+  H.assert_true(vim.api.nvim_win_is_valid(w_file), "real file split remained valid after forget")
+  H.assert_eq(vim.api.nvim_win_get_buf(w_file), fbuf, "real file buffer untouched after forget")
+
+  -- Case 2: sole main pane is a stopped session placeholder; forgetting returns to womni_splash
+  local sp2 = spaces.create_space("forget-sole", env_f.space_b)
+  local s2 = store.add_session({
+    space_id = sp2.id,
+    provider = "codex",
+    cwd = env_f.space_b,
+    native_id = "codex-forget-2",
+    status = "stopped",
+  })
+  local w_sole = spaces.main_windows(sp2.tabpage)[1]
+  local ph2 = spaces.get_or_create_placeholder(s2)
+  vim.api.nvim_win_set_buf(w_sole, ph2)
+  vim.api.nvim_set_current_win(w_sole)
+  local ok_f2, err_f2 = actions.forget_stopped(s2.id)
+  H.assert_true(ok_f2, "forget_stopped succeeded on sole placeholder: " .. tostring(err_f2))
+  local after_mains = spaces.main_windows(sp2.tabpage)
+  H.assert_eq(#after_mains, 1, "sole pane still present after forgetting")
+  H.assert_eq(vim.bo[vim.api.nvim_win_get_buf(after_mains[1])].filetype, "womni_splash", "sole pane returned to womni_splash")
+
+  -- Case 3: duplicate-window placeholder BufWinLeave resets only the leaving window, not the sibling still showing it
+  local sp3 = spaces.create_space("dup-ph", env_f.space_a)
+  local s3 = store.add_session({
+    space_id = sp3.id,
+    provider = "codex",
+    cwd = env_f.space_a,
+    native_id = "codex-dup-ph",
+    status = "stopped",
+  })
+  local ph3 = spaces.get_or_create_placeholder(s3)
+  local w1 = spaces.main_windows(sp3.tabpage)[1]
+  vim.api.nvim_win_set_buf(w1, ph3)
+  vim.api.nvim_set_current_win(w1)
+  vim.cmd("rightbelow vsplit")
+  local w2 = vim.api.nvim_get_current_win()
+  vim.api.nvim_win_set_buf(w2, ph3)
+  H.assert_eq(vim.wo[w1][0].statusline, " ", "w1 has placeholder statusline")
+  H.assert_eq(vim.wo[w2][0].statusline, " ", "w2 has placeholder statusline")
+  sidebar.open({ focus = true })
+  local other_buf = vim.api.nvim_create_buf(false, true)
+  vim.api.nvim_win_set_buf(w1, other_buf)
+  vim.wait(50, function() return vim.wo[w1][0].statusline == "" end, 5)
+  H.assert_eq(vim.wo[w1][0].statusline, "", "leaving window w1 had statusline reset")
+  H.assert_eq(vim.wo[w2][0].statusline, " ", "sibling window w2 kept placeholder statusline")
+  H.assert_eq(vim.wo[w2][0].fillchars, "eob: ", "sibling window w2 kept placeholder fillchars")
+end)
+
 H.summary("test_persistence_resume")
