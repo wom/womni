@@ -1,0 +1,64 @@
+name: CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  test:
+    name: Tests (${{ matrix.neovim.name }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        neovim:
+          - name: Neovim 0.11
+            version: v0.11.0
+            sha256: fe0a5bc79e64c5e4d9f844cd96157ebd3919ef1343b329e9ebc3f455924cc7d6
+          - name: Neovim stable
+            version: v0.13.0
+            sha256: c5729f72f4e1928b5a986237f6b9e0751471724734389c3d6110dab857a805a0
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install tmux, Python, and Git
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends tmux python3 git
+          tmux -V
+          python3 --version
+          git --version
+
+      - name: Install Neovim
+        env:
+          NEOVIM_VERSION: ${{ matrix.neovim.version }}
+          NEOVIM_SHA256: ${{ matrix.neovim.sha256 }}
+        working-directory: ${{ runner.temp }}
+        run: |
+          archive=nvim-linux-x86_64.tar.gz
+          curl --fail --silent --show-error --location --retry 3 --output "$archive" \
+            "https://github.com/neovim/neovim/releases/download/$NEOVIM_VERSION/$archive"
+          printf '%s  %s\n' "$NEOVIM_SHA256" "$archive" | sha256sum --check
+          tar -xzf "$archive"
+          echo "$RUNNER_TEMP/nvim-linux-x86_64/bin" >> "$GITHUB_PATH"
+
+      - name: Run test suite
+        env:
+          TERM: xterm-256color
+          NVIM_LOG_FILE: ${{ runner.temp }}/nvim.log
+        run: |
+          nvim --version
+          bash tests/run.sh
