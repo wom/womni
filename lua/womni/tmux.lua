@@ -43,8 +43,9 @@ local TMUX_CONF_CONTENT = table.concat({
   "",
 }, "\n")
 
--- ASCII unit separator (0x1f) with controlled fields first and pane_title last
-local FIELD_SEP = "\31"
+-- Printable ASCII sentinel (avoids tmux control-char escaping and non-UTF-8 locale mangling);
+-- controlled fields come first and pane_title last so any literal occurrence is rejoined intact.
+local FIELD_SEP = "<|womni|>"
 
 local LIST_FIELDS = {
   "#{session_name}",
@@ -65,6 +66,12 @@ local LIST_FIELDS = {
 }
 
 local LIST_FORMAT = table.concat(LIST_FIELDS, FIELD_SEP)
+
+local LIST_CLIENTS_FORMAT = table.concat({
+  "#{session_name}",
+  "#{client_pid}",
+  "#{client_name}",
+}, FIELD_SEP)
 
 function M.field_separator()
   return FIELD_SEP
@@ -349,11 +356,11 @@ local function parse_session_line(line)
   if #parts >= 15 then
     session_uid = parts[13] or ""
     attached_list = parts[14] or ""
-    pane_title = (#parts > 15) and table.concat(parts, " ", 15) or (parts[15] or "")
+    pane_title = (#parts > 15) and table.concat(parts, FIELD_SEP, 15) or (parts[15] or "")
   else
     session_uid = ""
     attached_list = ""
-    pane_title = (#parts > 13) and table.concat(parts, " ", 13) or (parts[13] or "")
+    pane_title = (#parts > 13) and table.concat(parts, FIELD_SEP, 13) or (parts[13] or "")
   end
   pane_title = (pane_title or ""):gsub("\t", " ")
   return {
@@ -471,7 +478,7 @@ function M.list_all_clients(cb)
   local argv = base_argv()
   table.insert(argv, "list-clients")
   table.insert(argv, "-F")
-  table.insert(argv, "#{session_name}\t#{client_pid}\t#{client_name}")
+  table.insert(argv, LIST_CLIENTS_FORMAT)
 
   local function parse(res)
     if res.code ~= 0 then
@@ -483,10 +490,18 @@ function M.list_all_clients(cb)
     local by_session = {}
     for _, line in ipairs(vim.split(res.stdout or "", "\n", { plain = true })) do
       if line ~= "" then
-        local sname, pid_str, cname = line:match("^([^\t]+)\t(%d+)%s*(.*)$")
-        if sname and pid_str then
+        local sname, pid_str, cname
+        local parts = vim.split(line, FIELD_SEP, { plain = true })
+        if #parts >= 3 then
+          sname = parts[1]
+          pid_str = parts[2]
+          cname = table.concat(parts, FIELD_SEP, 3)
+        else
+          sname, pid_str, cname = line:match("^([^\t]+)\t(%d+)%s*(.*)$")
+        end
+        if sname and sname ~= "" and pid_str and pid_str:match("^%d+$") then
           by_session[sname] = by_session[sname] or {}
-          table.insert(by_session[sname], { pid = tonumber(pid_str), name = cname })
+          table.insert(by_session[sname], { pid = tonumber(pid_str), name = cname or "" })
         end
       end
     end

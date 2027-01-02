@@ -137,19 +137,20 @@ function M.new_mock_tmux(util)
       if not raw_t then
         local fmt = parse_flag(argv, "-F") or ""
         local include_session = fmt:find("#{session_name}", 1, true) ~= nil
+        local client_sep = fmt:match("^#{session_name}(.-)#{client_pid}") or "\t"
         local out = {}
         for _, s in pairs(server.sessions) do
           if type(s.clients) == "table" and #s.clients > 0 then
             for _, c in ipairs(s.clients) do
               if include_session then
-                table.insert(out, s.name .. "\t" .. tostring(c.pid) .. "\t" .. tostring(c.name or "/dev/pts/1"))
+                table.insert(out, s.name .. client_sep .. tostring(c.pid) .. client_sep .. tostring(c.name or "/dev/pts/1"))
               else
                 table.insert(out, tostring(c.pid) .. " " .. tostring(c.name or "/dev/pts/1"))
               end
             end
           elseif s.attached and s.attached > 0 and s.client_pid then
             if include_session then
-              table.insert(out, s.name .. "\t" .. tostring(s.client_pid) .. "\t" .. (s.attached_list or "/dev/pts/1"))
+              table.insert(out, s.name .. client_sep .. tostring(s.client_pid) .. client_sep .. (s.attached_list or "/dev/pts/1"))
             else
               table.insert(out, tostring(s.client_pid) .. " " .. (s.attached_list or "/dev/pts/1"))
             end
@@ -331,7 +332,8 @@ function M.new_mock_tmux(util)
       if server.inspect_hook then
         server.inspect_hook(server)
       end
-      local sep = "\31"
+      local fmt = parse_flag(argv, "-F") or ""
+      local sep = fmt:match("^#{session_name}(.-)#{session_created}") or require("womni.tmux").field_separator()
       local lines = {}
       for _, s in pairs(server.sessions) do
         local safe_title = (s.pane_title or ""):gsub("\t", " ")

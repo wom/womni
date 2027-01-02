@@ -75,6 +75,7 @@ function M.defaults()
       initial = "◌",
       unknown = "?",
       stopped = "■",
+      resumable = "↺",
       warn = "⚠",
       expanded = "▾",
       collapsed = "▸",
@@ -154,17 +155,32 @@ end
 
 function M.setup_highlights()
   local set = vim.api.nvim_set_hl
+  local function set_non_italic_hl(name, source, fallback_link, extra)
+    local ok, hl = pcall(vim.api.nvim_get_hl, 0, { name = source, link = false })
+    if ok and type(hl) == "table" and (hl.fg ~= nil or hl.ctermfg ~= nil) then
+      local spec = vim.tbl_extend("force", {
+        default = true,
+        fg = hl.fg,
+        ctermfg = hl.ctermfg,
+        italic = false,
+      }, extra or {})
+      set(0, name, spec)
+    else
+      set(0, name, { default = true, link = fallback_link })
+    end
+  end
+
   set(0, "WomniHeader", { default = true, link = "Title" })
   set(0, "WomniNeedsYou", { default = true, link = "WarningMsg" })
   set(0, "WomniWorking", { default = true, link = "DiagnosticInfo" })
   set(0, "WomniDone", { default = true, link = "DiagnosticOk" })
-  set(0, "WomniIdle", { default = true, link = "Comment" })
-  set(0, "WomniInitial", { default = true, link = "Comment" })
-  set(0, "WomniUnknown", { default = true, link = "Comment" })
-  set(0, "WomniStopped", { default = true, link = "Comment" })
+  set_non_italic_hl("WomniIdle", "Comment", "NonText")
+  set_non_italic_hl("WomniInitial", "Comment", "NonText")
+  set_non_italic_hl("WomniUnknown", "Comment", "NonText")
+  set_non_italic_hl("WomniStopped", "Comment", "NonText")
   set(0, "WomniUnmatchedWarn", { default = true, link = "WarningMsg" })
   set(0, "WomniSpaceName", { default = true, link = "Title" })
-  set(0, "WomniSpaceInactive", { default = true, link = "Comment" })
+  set_non_italic_hl("WomniSpaceInactive", "Comment", "NonText")
   set(0, "WomniFocusedRow", { default = true, link = "CursorLine" })
   set(0, "WomniAction", { default = true, link = "Special" })
   set(0, "WomniVisible", { default = true, link = "Special" })
@@ -176,8 +192,9 @@ function M.setup_highlights()
   set(0, "WomniSplash5", { default = true, link = "DiagnosticOk" })
   set(0, "WomniSplash6", { default = true, link = "Special" })
   set(0, "WomniSplashShadow", { default = true, link = "NonText" })
-  set(0, "WomniSplashSub", { default = true, link = "Comment" })
-  set(0, "WomniSplashKey", { default = true, link = "Special" })
+  set_non_italic_hl("WomniSplashSub", "Comment", "NonText")
+  set_non_italic_hl("WomniSplashKey", "Special", "Special", { bold = true })
+  set_non_italic_hl("WomniSplashText", "Normal", "Normal")
   set(0, "WomniSplashOrnament", { default = true, link = "Special" })
 end
 

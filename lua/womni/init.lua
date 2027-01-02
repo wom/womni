@@ -63,6 +63,9 @@ local function wire_callbacks()
   spaces.set_placeholder_resume_fn(function(sess)
     terminal.open_session(sess)
   end)
+  spaces.set_placeholder_forget_fn(function(sess)
+    actions.forget_stopped(sess.id)
+  end)
   sidebar.set_callbacks({
     open_session = function(sid, opts) actions.open_session(sid, opts) end,
     switch_space = function(spid) actions.select_space(spid) end,
@@ -101,6 +104,7 @@ local function wire_callbacks()
       sidebar.render()
     end
     splash.render_all()
+    spaces.render_all_placeholders()
     if is_womni_active() then
       notify.update_window_title()
     end
@@ -488,6 +492,7 @@ local function register_autocmds()
     callback = function()
       sidebar.on_win_resized()
       splash.render_all()
+      spaces.render_all_placeholders()
     end,
   })
 
@@ -570,7 +575,7 @@ local function register_autocmds()
           spaces.switch_space(store.state.active_space_id)
         end
         sidebar.open()
-        splash.open_popup({ once = true })
+        spaces.ensure_inline_splash()
         review.start_poll_timer()
       end
     end,

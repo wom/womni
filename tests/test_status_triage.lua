@@ -627,6 +627,60 @@ H.test("shell-hosted agent promotes active_provider, tracks triage/sidebar, reve
   H.assert_eq(list[1].pane_title, "Implement 30s Wait - GitHub Copilot", "pane_title preserves 't' and replaces tab")
 end)
 
+H.test("tmux format strings use printable ASCII sentinel and parse edge-case output", function()
+  local tmux = require("womni.tmux")
+  local env_f = H.new_temp_env()
+  H.setup_fresh_womni(env_f)
+
+  local sep = tmux.field_separator()
+  H.assert_true(type(sep) == "string" and sep:match("^[\33-\126]+$") ~= nil, "field_separator is non-empty printable non-whitespace ASCII")
+
+  local seen_sessions_fmt = nil
+  local seen_clients_fmt = nil
+  local tricky_title = "title " .. sep .. " \\037\tend"
+  tmux.set_runner(function(argv)
+    local fmt = nil
+    for i = 1, #argv - 1 do
+      if argv[i] == "-F" then
+        fmt = argv[i + 1]
+      end
+    end
+    for _, a in ipairs(argv) do
+      if a == "list-sessions" then
+        seen_sessions_fmt = fmt
+        local row = table.concat({
+          "womni-s1", "1700000000", "0", "0", "",
+          "1", "s1", "sp1", "r1", "shell", env_f.space_a, env_f.space_a,
+          "$1", "", tricky_title,
+        }, sep)
+        return { code = 0, stdout = row .. "\n", stderr = "" }
+      elseif a == "list-clients" then
+        seen_clients_fmt = fmt
+        local lines = {
+          table.concat({ "womni-s1", "1234", "/dev/pts/1" }, sep),
+          "womni-s2\t5678\t/dev/pts/2",
+        }
+        return { code = 0, stdout = table.concat(lines, "\n") .. "\n", stderr = "" }
+      end
+    end
+    return { code = 1, stdout = "", stderr = "unexpected command" }
+  end)
+
+  local list, lerr = tmux.list_sessions()
+  H.assert_true(list ~= nil, "list_sessions failed: " .. tostring(lerr))
+  H.assert_true(seen_sessions_fmt ~= nil and seen_sessions_fmt:match("^[\32-\126]+$") ~= nil, "list-sessions -F is printable ASCII only")
+  H.assert_eq(#list, 1, "one session parsed")
+  H.assert_eq(list[1].pane_title, "title " .. sep .. " \\037 end", "pane_title preserves sentinel and \\037 while normalizing tab")
+
+  local cmap, cerr = tmux.list_all_clients()
+  H.assert_true(cmap ~= nil, "list_all_clients failed: " .. tostring(cerr))
+  H.assert_true(seen_clients_fmt ~= nil and seen_clients_fmt:match("^[\32-\126]+$") ~= nil, "list-clients -F is printable ASCII only")
+  H.assert_eq(cmap["womni-s1"][1].pid, 1234, "sentinel-delimited client pid parsed")
+  H.assert_eq(cmap["womni-s1"][1].name, "/dev/pts/1", "sentinel-delimited client name parsed")
+  H.assert_eq(cmap["womni-s2"][1].pid, 5678, "legacy tab-delimited client pid parsed")
+  H.assert_eq(cmap["womni-s2"][1].name, "/dev/pts/2", "legacy tab-delimited client name parsed")
+end)
+
 H.test("notifications fire on needs_you/done transitions and window title follows attention priority", function()
   local config = require("womni.config")
   local notify = require("womni.notify")

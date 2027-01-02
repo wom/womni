@@ -779,7 +779,7 @@ H.test("splash screen shows in empty Spaces, yields to sessions, returns on clos
   H.assert_eq(vim.bo[after_buf].filetype, "womni_splash", "closing lone pane restores splash")
   H.assert_true(vim.api.nvim_buf_is_valid(sess.bufnr) and sess.status ~= "stopped", "session stayed alive")
 
-  -- focus_sidebar opens the floating WOMNI welcome popup once, dismisses easily, and skips auto-review
+  -- focus_sidebar skips auto-review and does NOT open the floating welcome popup
   local env8 = H.new_temp_env()
   local ctx8 = H.setup_fresh_womni(env8)
   local splash = require("womni.splash")
@@ -792,19 +792,20 @@ H.test("splash screen shows in empty Spaces, yields to sessions, returns on clos
   actions.focus_sidebar()
   H.assert_true(sidebar.is_open(), "sidebar opened")
   H.assert_false(review.is_open(), "Review Sessions popup did NOT auto-open")
-  H.assert_true(splash.is_popup_open(), "welcome popup opened on first entry")
+  H.assert_false(splash.is_popup_open(), "focus_sidebar does not auto-open welcome popup")
+  H.assert_true(sidebar.is_sidebar_win(vim.api.nvim_get_current_win()), "focus stays on sidebar")
+  -- :WomniSplash / open_splash opens popup on demand anytime
+  actions.open_splash()
+  H.assert_true(splash.is_popup_open(), "open_splash shows popup on demand")
   local ptxt = table.concat(vim.api.nvim_buf_get_lines(vim.api.nvim_get_current_buf(), 0, -1, false), "\n")
   H.assert_contains(ptxt, "██╗", "welcome popup contains WOMNI ASCII art")
   H.assert_contains(ptxt, "Dismiss", "welcome popup shows dismiss hint")
   -- Press <Esc> to dismiss immediately
   vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes("<Esc>", true, false, true), "x", false)
   H.assert_false(splash.is_popup_open(), "Esc dismissed welcome popup")
-  -- Second focus_sidebar does NOT re-open welcome popup
-  actions.focus_sidebar()
-  H.assert_false(splash.is_popup_open(), "welcome popup only auto-shows once")
-  -- :WomniSplash / open_splash opens popup on demand anytime
+  -- Space also dismisses on-demand popup
   actions.open_splash()
-  H.assert_true(splash.is_popup_open(), "open_splash shows popup on demand")
+  H.assert_true(splash.is_popup_open(), "open_splash shows popup again on demand")
   vim.api.nvim_feedkeys(" ", "x", false)
   H.assert_false(splash.is_popup_open(), "Space dismissed welcome popup")
 end)
@@ -945,7 +946,14 @@ H.test("wave 1 windowing: vim.wo[win][0] preserves global options, splash restor
   vim.go.foldcolumn = "1"
   vim.go.statuscolumn = "%l "
   vim.go.winfixwidth = false
+  local orig_fillchars = vim.go.fillchars
+  local orig_statusline = vim.go.statusline
+  local orig_winbar = vim.go.winbar
   sidebar.open()
+  local sb_win = sidebar.find_win_in_tab(vim.api.nvim_get_current_tabpage())
+  H.assert_eq(vim.wo[sb_win][0].fillchars, "eob: ", "sidebar hides eob tildes")
+  H.assert_eq(vim.wo[sb_win][0].statusline, " ", "sidebar uses blank statusline")
+  H.assert_eq(vim.wo[sb_win][0].winbar, "", "sidebar clears winbar")
   local sbuf = splash.create_buf()
   local sp_win = vim.api.nvim_get_current_win()
   vim.api.nvim_win_set_buf(sp_win, sbuf)
@@ -956,7 +964,13 @@ H.test("wave 1 windowing: vim.wo[win][0] preserves global options, splash restor
   H.assert_eq(vim.go.foldcolumn, "1", "global foldcolumn preserved")
   H.assert_eq(vim.go.statuscolumn, "%l ", "global statuscolumn preserved")
   H.assert_eq(vim.go.winfixwidth, false, "global winfixwidth preserved")
+  H.assert_eq(vim.go.fillchars, orig_fillchars, "global fillchars preserved")
+  H.assert_eq(vim.go.statusline, orig_statusline, "global statusline preserved")
+  H.assert_eq(vim.go.winbar, orig_winbar, "global winbar preserved")
   H.assert_eq(vim.wo[sp_win][0].number, false, "splash window local number is false")
+  H.assert_eq(vim.wo[sp_win][0].fillchars, "eob: ", "splash window hides eob tildes")
+  H.assert_eq(vim.wo[sp_win][0].statusline, " ", "splash window uses blank statusline")
+  H.assert_eq(vim.wo[sp_win][0].winbar, "", "splash window clears winbar")
 
   -- Leaving splash restores local opts synchronously (before next BufWinEnter/TermOpen)
   local new_buf = vim.api.nvim_create_buf(false, true)
@@ -964,6 +978,9 @@ H.test("wave 1 windowing: vim.wo[win][0] preserves global options, splash restor
   H.assert_eq(vim.wo[sp_win][0].number, true, "splash restored local number synchronously")
   H.assert_eq(vim.wo[sp_win][0].signcolumn, "yes", "splash restored local signcolumn synchronously")
   H.assert_eq(vim.wo[sp_win][0].statuscolumn, "%l ", "splash restored local statuscolumn synchronously")
+  H.assert_eq(vim.wo[sp_win][0].fillchars, orig_fillchars, "splash restored local fillchars synchronously")
+  H.assert_eq(vim.wo[sp_win].statusline, orig_statusline, "splash restored effective statusline synchronously")
+  H.assert_eq(vim.wo[sp_win].winbar, orig_winbar, "splash restored effective winbar synchronously")
   sidebar.close()
 
   -- Casual nvim (unactivated) does not create/write state.json on VimLeavePre or hijack titlestring
@@ -1191,13 +1208,15 @@ H.test("combined Spaces-top and bottom-anchored Agents sidebar layout, collapse,
   sidebar.open()
   sidebar.render()
 
-  -- 1. Empty state (0 Spaces, 0 Agents) still renders bottom Agents 0 + No active agents
+  -- 1. Empty state (0 Spaces, 0 Agents) auto-collapses bottom Agents 0 to a single footer line
   local sb_win = sidebar.find_win_in_tab(vim.api.nvim_get_current_tabpage())
   local buf = sidebar.get_bufnr()
-  local empty_txt = table.concat(vim.api.nvim_buf_get_lines(buf, 0, -1, false), "\n")
+  local empty_lines = vim.api.nvim_buf_get_lines(buf, 0, -1, false)
+  local empty_txt = table.concat(empty_lines, "\n")
   H.assert_contains(empty_txt, "[+] New space", "0-space prompt rendered")
-  H.assert_contains(empty_txt, "Agents 0", "bottom Agents 0 header rendered with 0 spaces")
-  H.assert_contains(empty_txt, "No active agents", "empty agents hint rendered below divider")
+  H.assert_contains(empty_txt, "▸ Agents 0", "bottom Agents 0 auto-collapsed to 1-line footer")
+  H.assert_not_contains(empty_txt, "No active agents", "empty agents slab omitted when auto-collapsed")
+  H.assert_contains(empty_lines[#empty_lines], "▸ Agents 0", "collapsed empty Agents footer pinned at very bottom")
 
   -- 2. Spaces at top, horizontal divider, live Agents at bottom (excluding Shell)
   local sp = spaces.create_space("my-repo", env_cb.space_a)
@@ -1757,6 +1776,122 @@ H.test("review fixes: picker trailing spaces, configured git root, symlink Space
   H.assert_eq(#compact_active, 1, "compact view highlights exactly one active Space")
   H.assert_eq(compact_active[1], sp1.id, "compact view highlights current tab Space")
   sidebar.close()
+end)
+
+H.test("stopped sidebar rows omit text suffixes, use resumable glyph, and disambiguate duplicate untitled sessions", function()
+  local env_st = H.new_temp_env()
+  H.setup_fresh_womni(env_st)
+  local sp = spaces.create_space("dup-sp", env_st.space_a)
+  local s1 = store.add_session({
+    space_id = sp.id,
+    provider = "agy",
+    cwd = env_st.space_a,
+    native_id = "conv-aaaa1111",
+    status = "stopped",
+  })
+  local s2 = store.add_session({
+    space_id = sp.id,
+    provider = "agy",
+    cwd = env_st.space_a,
+    native_id = "conv-bbbb2222",
+    status = "stopped",
+  })
+  local s3 = store.add_session({
+    space_id = sp.id,
+    provider = "shell",
+    cwd = env_st.space_a,
+    status = "stopped",
+  })
+
+  store.state.sidebar_view = "spaces"
+  store.state.sidebar_compact = false
+  sidebar.open()
+  sidebar.render()
+
+  local buf = sidebar.get_bufnr()
+  local lines = vim.api.nvim_buf_get_lines(buf, 0, -1, false)
+  local txt = table.concat(lines, "\n")
+  H.assert_not_contains(txt, "(resumable)", "resumable text suffix removed")
+  H.assert_not_contains(txt, "(stopped)", "stopped text suffix removed")
+  H.assert_contains(txt, "agy · 1111", "first duplicate untitled session disambiguated by native_id suffix")
+  H.assert_contains(txt, "agy · 2222", "second duplicate untitled session disambiguated by native_id suffix")
+
+  local ns = vim.api.nvim_create_namespace("womni_sidebar")
+  local snap = sidebar.row_meta_snapshot()
+  local got_s1_glyph, got_s3_glyph = nil, nil
+  for idx, m in ipairs(snap) do
+    if m.kind == "session" and (m.id == s1.id or m.id == s3.id) then
+      local ems = vim.api.nvim_buf_get_extmarks(buf, ns, { idx - 1, 0 }, { idx - 1, -1 }, { details = true })
+      for _, em in ipairs(ems) do
+        local vt = em[4] and em[4].virt_text
+        if vt and vt[1] and vt[1][1] then
+          if m.id == s1.id then got_s1_glyph = vt[1][1] end
+          if m.id == s3.id then got_s3_glyph = vt[1][1] end
+        end
+      end
+    end
+  end
+  H.assert_true(got_s1_glyph ~= nil and got_s1_glyph:find("↺", 1, true) ~= nil, "resumable stopped row shows ↺ glyph")
+  H.assert_true(got_s3_glyph ~= nil and got_s3_glyph:find("■", 1, true) ~= nil, "non-resumable stopped row shows ■ glyph")
+  H.assert_true(s2 ~= nil, "second stopped session present")
+  sidebar.close()
+end)
+
+H.test("splash key grid aligns both columns straight and aux sidebars like neo-tree are excluded from main_windows/layout", function()
+  local env_reg = H.new_temp_env()
+  H.setup_fresh_womni(env_reg)
+  local sp = spaces.create_space("align-sp", env_reg.space_a)
+  local mains = spaces.main_windows(sp.tabpage)
+  local sbuf = vim.api.nvim_win_get_buf(mains[1])
+  local slines = vim.api.nvim_buf_get_lines(sbuf, 0, -1, false)
+  local left_cols = {}
+  local right_cols = {}
+  local markers = {
+    { "[c] Codex", "[n] Next input" },
+    { "[p] Copilot", "[r] Review" },
+    { "[l] Claude", "[g] Goto" },
+    { "[a] agy", "[N] New space" },
+    { "[t] Shell", "[m] Menu" },
+  }
+  for _, pair in ipairs(markers) do
+    local found_row = nil
+    for _, line in ipairs(slines) do
+      if line:find(pair[1], 1, true) and line:find(pair[2], 1, true) then
+        found_row = line
+        break
+      end
+    end
+    H.assert_true(found_row ~= nil, "found splash key row for " .. pair[1])
+    table.insert(left_cols, found_row:find(pair[1], 1, true))
+    table.insert(right_cols, found_row:find(pair[2], 1, true))
+  end
+  for i = 2, #left_cols do
+    H.assert_eq(left_cols[i], left_cols[1], "left splash column aligned across rows")
+    H.assert_eq(right_cols[i], right_cols[1], "right splash column aligned across rows")
+  end
+
+  -- neo-tree auxiliary sidebar must be ignored by main_windows() and snapshot_layout()
+  local real_file = vim.fs.joinpath(env_reg.space_a, "real.lua")
+  require("womni.util").atomic_write_file(real_file, "return {}\n")
+  local fbuf = vim.fn.bufadd(real_file)
+  vim.fn.bufload(fbuf)
+  vim.api.nvim_win_set_buf(mains[1], fbuf)
+
+  vim.cmd("topleft vsplit")
+  local nt_win = vim.api.nvim_get_current_win()
+  local nt_buf = vim.api.nvim_create_buf(false, true)
+  vim.bo[nt_buf].buftype = "nofile"
+  vim.bo[nt_buf].filetype = "neo-tree"
+  vim.api.nvim_win_set_buf(nt_win, nt_buf)
+  vim.wo[nt_win][0].winfixwidth = true
+
+  H.assert_true(spaces.is_aux_win(nt_win), "neo-tree window classified as aux")
+  local after_mains = spaces.main_windows(sp.tabpage)
+  H.assert_eq(#after_mains, 1, "neo-tree excluded from main_windows")
+  local snap = spaces.snapshot_layout(sp)
+  H.assert_eq(snap.type, "leaf", "neo-tree excluded from snapshot_layout")
+  H.assert_eq(snap.pane.kind, "file", "real file leaf preserved in snapshot_layout")
+  pcall(vim.api.nvim_win_close, nt_win, true)
 end)
 
 H.summary("test_spaces_sidebar")

@@ -95,6 +95,9 @@ function M.apply_win_opts(win)
   vim.wo[win][0].wrap = false
   vim.wo[win][0].spell = false
   vim.wo[win][0].winfixwidth = false
+  pcall(function() vim.wo[win][0].fillchars = "eob: " end)
+  pcall(function() vim.wo[win][0].statusline = " " end)
+  pcall(function() vim.wo[win][0].winbar = "" end)
 end
 
 function M.restore_win_opts(win)
@@ -111,6 +114,29 @@ function M.restore_win_opts(win)
   vim.wo[win][0].spell = vim.go.spell
   vim.wo[win][0].list = vim.go.list
   vim.wo[win][0].winfixwidth = false
+  pcall(function() vim.wo[win][0].fillchars = vim.go.fillchars end)
+  pcall(function() vim.wo[win][0].statusline = "" end)
+  pcall(function() vim.wo[win][0].winbar = "" end)
+end
+
+local function unlist_if_empty_unnamed(buf)
+  if not buf or not vim.api.nvim_buf_is_valid(buf) then
+    return
+  end
+  if not vim.bo[buf].buflisted or vim.bo[buf].buftype ~= "" then
+    return
+  end
+  if vim.api.nvim_buf_get_name(buf) ~= "" or vim.bo[buf].modified then
+    return
+  end
+  local lines = vim.api.nvim_buf_get_lines(buf, 0, 2, false)
+  if not (#lines == 0 or (#lines == 1 and lines[1] == "")) then
+    return
+  end
+  if #vim.fn.win_findbuf(buf) > 0 then
+    return
+  end
+  pcall(function() vim.bo[buf].buflisted = false end)
 end
 
 local function setup_keymaps(buf)
@@ -318,10 +344,34 @@ local function build_blocks(sp, opts)
     })
   end
 
+  local width = opts.width or 80
+  local rule_w = math.min(47, math.max(12, width - 4))
+  local col_w = (width >= 50) and 22 or 16
+  local key_rows = {
+    { "[c] Codex", "[n] Next input" },
+    { "[p] Copilot", "[r] Review" },
+    { "[l] Claude", "[g] Goto" },
+    { "[a] agy", "[N] New space" },
+    { "[t] Shell", string.format("[m] Menu (%s)", menu_key) },
+  }
+
+  local max_right = 0
+  for _, pair in ipairs(key_rows) do
+    local rw = vim.fn.strdisplaywidth(pair[2])
+    if rw > max_right then
+      max_right = rw
+    end
+  end
+
   table.insert(blocks, { text = "", kind = "blank" })
-  table.insert(blocks, { text = "[c] Codex   [p] Copilot   [l] Claude   [a] agy", kind = "keys" })
-  table.insert(blocks, { text = "[t] Shell   [n] Next input   [r] Review", kind = "keys" })
-  table.insert(blocks, { text = string.format("[g] Goto   [N] New space   [m] Menu (%s)", menu_key), kind = "keys" })
+  table.insert(blocks, { text = string.rep("─", rule_w), kind = "rule" })
+  table.insert(blocks, { text = "", kind = "blank" })
+  for _, pair in ipairs(key_rows) do
+    local left, right = pair[1], pair[2]
+    local lpad = math.max(2, col_w - vim.fn.strdisplaywidth(left))
+    local rpad = math.max(0, max_right - vim.fn.strdisplaywidth(right))
+    table.insert(blocks, { text = left .. string.rep(" ", lpad) .. right .. string.rep(" ", rpad), kind = "keys" })
+  end
   if opts.is_popup then
     table.insert(blocks, { text = "", kind = "blank" })
     table.insert(blocks, { text = "[Esc / Space / Enter / Click] Dismiss", kind = "dismiss" })
@@ -342,11 +392,13 @@ local function apply_block_highlights(buf, blocks, out_lines, top_pad)
       pcall(vim.api.nvim_buf_add_highlight, buf, ns, "WomniSplashSub", row_idx, 0, #line)
     elseif blk.kind == "status" then
       pcall(vim.api.nvim_buf_add_highlight, buf, ns, blk.hl or "WomniHeader", row_idx, 0, #line)
+    elseif blk.kind == "rule" then
+      pcall(vim.api.nvim_buf_add_highlight, buf, ns, "WomniDim", row_idx, 0, #line)
     elseif blk.kind == "warn" then
       pcall(vim.api.nvim_buf_add_highlight, buf, ns, "WomniUnmatchedWarn", row_idx, 0, #line)
       highlight_key_tokens(buf, row_idx, line)
     elseif blk.kind == "keys" then
-      pcall(vim.api.nvim_buf_add_highlight, buf, ns, "Comment", row_idx, 0, #line)
+      pcall(vim.api.nvim_buf_add_highlight, buf, ns, "WomniSplashText", row_idx, 0, #line)
       highlight_key_tokens(buf, row_idx, line)
     elseif blk.kind == "dismiss" then
       pcall(vim.api.nvim_buf_add_highlight, buf, ns, "WomniSplashSub", row_idx, 0, #line)
@@ -368,7 +420,8 @@ function M.render(buf, win, opts)
   end
   sp = sp or store.get_active_space()
 
-  local blocks = build_blocks(sp, opts)
+  local render_opts = vim.tbl_extend("force", opts or {}, { width = width })
+  local blocks = build_blocks(sp, render_opts)
   local top_pad = math.max(0, math.floor((height - #blocks) / 2))
   local out_lines = {}
   for _ = 1, top_pad do
@@ -399,7 +452,11 @@ function M.open_popup(opts)
   M.close_popup()
 
   local sp = store.get_active_space()
-  local blocks = build_blocks(sp, { is_popup = true, force_hooks = true })
+  local blocks = build_blocks(sp, {
+    is_popup = true,
+    force_hooks = true,
+    width = math.max(50, math.min(60, vim.o.columns - 8)),
+  })
   local max_w = 0
   for _, blk in ipairs(blocks) do
     local dw = vim.fn.strdisplaywidth(blk.text)
@@ -454,6 +511,17 @@ function M.open_popup(opts)
     return nil, nil
   end
   M.apply_win_opts(win)
+
+  for idx, blk in ipairs(blocks) do
+    if blk.kind == "keys" then
+      local cur_row = top_pad + idx
+      local cur_line = out_lines[cur_row] or ""
+      local first_non_space = cur_line:find("%S")
+      local cur_col = first_non_space and (first_non_space - 1) or 0
+      pcall(vim.api.nvim_win_set_cursor, win, { cur_row, cur_col })
+      break
+    end
+  end
 
   popup_win = win
   popup_buf = buf
@@ -535,8 +603,10 @@ function M.show_in_win(win)
   if not win or not vim.api.nvim_win_is_valid(win) then
     return nil
   end
+  local prev_buf = vim.api.nvim_win_get_buf(win)
   local buf = M.create_buf()
   vim.api.nvim_win_set_buf(win, buf)
+  unlist_if_empty_unnamed(prev_buf)
   M.apply_win_opts(win)
   M.render(buf, win)
   return buf

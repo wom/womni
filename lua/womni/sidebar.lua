@@ -148,6 +148,12 @@ local function apply_sidebar_win_opts(win)
   pcall(function()
     vim.wo[win][0].fillchars = "eob: "
   end)
+  pcall(function()
+    vim.wo[win][0].statusline = " "
+  end)
+  pcall(function()
+    vim.wo[win][0].winbar = ""
+  end)
 end
 
 local STATUS_GROUPS = {
@@ -829,23 +835,42 @@ local function build_spaces_lines(width, now_ts, win_height)
 
       if not sp.collapsed then
         local sessions = store.sessions_in_space(sp.id)
+        local title_counts = {}
+        for _, s in ipairs(sessions) do
+          local t = M.row_title(s)
+          title_counts[t] = (title_counts[t] or 0) + 1
+        end
         for _, sess in ipairs(sessions) do
           if providers.is_session_agent(sess) and sess.status == "working" then
             last_rendered_working = true
           end
           local pmeta = providers.provider_meta(providers.effective_provider(sess))
           local glyph, ghl = status_glyph(sess.status)
-          if not providers.is_session_agent(sess) then
-            glyph = sess.status == "stopped" and (icons.stopped or "■") or "○"
+          local is_stopped = (sess.status == "stopped")
+          if is_stopped then
+            if sess.native_id and sess.native_id ~= "" then
+              glyph = icons.resumable or "↺"
+            else
+              glyph = icons.stopped or "■"
+            end
+            ghl = "WomniStopped"
+          elseif not providers.is_session_agent(sess) then
+            glyph = "○"
             ghl = "WomniIdle"
           end
           local title = M.row_title(sess)
-          local suffix = ""
-          if sess.status == "stopped" then
-            if sess.native_id and sess.native_id ~= "" then
-              suffix = " (resumable)"
+          local has_custom_title = (sess.label and sess.label ~= "") or (sess.term_title and sess.term_title ~= "")
+          if (not has_custom_title) and (title_counts[title] or 0) > 1 then
+            local tag
+            if sess.cwd and sess.cwd ~= "" and util.normalize_dir(sess.cwd) ~= util.normalize_dir(sp.dir) then
+              tag = vim.fs.basename(sess.cwd)
+            elseif sess.native_id and sess.native_id ~= "" then
+              tag = sess.native_id:sub(-4)
             else
-              suffix = " (stopped)"
+              tag = tostring(sess.id):sub(-4)
+            end
+            if tag and tag ~= "" then
+              title = title .. " · " .. tag
             end
           end
           local age = util.format_age(sess.updated_at or sess.created_at, now_ts)
@@ -855,12 +880,15 @@ local function build_spaces_lines(width, now_ts, win_height)
           local base_pad = is_child and (" " .. string.rep("  ", depth)) or " "
           local rail, rail_hl, is_focused = visibility_rail(vstate)
           local prefix = base_pad .. rail
-          local left_raw = string.format("%s %s%s", pmeta.icon, title, suffix)
+          local left_raw = string.format("%s %s", pmeta.icon, title)
           local left = prefix .. util.truncate_display(left_raw, max_left)
           table.insert(lines, left)
           table.insert(meta, { kind = "session", key = "session:" .. sess.id, id = sess.id })
           if rail_hl then
             table.insert(highlights, { line = #lines - 1, col = 0, end_col = #prefix, hl = rail_hl })
+          end
+          if is_stopped and #left > #prefix then
+            table.insert(highlights, { line = #lines - 1, col = #prefix, end_col = #left, hl = "WomniStopped" })
           end
           table.insert(extmarks, {
             line = #lines - 1,
@@ -880,13 +908,15 @@ local function build_spaces_lines(width, now_ts, win_height)
   local b_highlights = {}
 
   local collapsed = store.state.agents_section_collapsed == true
-  local arrow = collapsed and (icons.collapsed or "▸") or (icons.expanded or "▾")
+  local has_agents = (#matched_agents > 0 or #unmatched > 0)
+  local effective_collapsed = collapsed or (not has_agents)
+  local arrow = effective_collapsed and (icons.collapsed or "▸") or (icons.expanded or "▾")
   local section_hdr = string.format("%s Agents %d", arrow, #matched_agents)
   table.insert(b_lines, section_hdr)
   table.insert(b_meta, { kind = "agents_section", key = "section:agents" })
-  table.insert(b_highlights, { line = 0, col = 0, end_col = #section_hdr, hl = "WomniHeader" })
+  table.insert(b_highlights, { line = 0, col = 0, end_col = #section_hdr, hl = has_agents and "WomniHeader" or "WomniDim" })
 
-  if collapsed then
+  if effective_collapsed then
     local n_needs, n_working, n_done = 0, 0, 0
     for _, sess in ipairs(matched_agents) do
       if sess.status == "needs_you" then
@@ -945,7 +975,7 @@ local function build_spaces_lines(width, now_ts, win_height)
   local bottom_count = #b_lines
   local wh = math.max(1, win_height or 24)
   local bottom_slot
-  if collapsed then
+  if effective_collapsed then
     bottom_slot = bottom_count
   else
     local target_bottom = math.max(bottom_count, math.max(6, math.min(14, math.floor(wh * 0.35))))

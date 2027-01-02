@@ -36,7 +36,7 @@ H.test("atomic save/load persists Spaces, sidebar view, and excludes runtime fie
   H.assert_not_contains(layout_json, "womni_sidebar")
 end)
 
-H.test("restore recreates row/col split layout with placeholders and zero autostart", function()
+H.test("restore collapses all-stopped layout to splash and recreates active splits with styled placeholders and zero autostart", function()
   -- Re-setup fresh Neovim session loading saved store
   ctx = H.setup_fresh_womni(env)
   local sp1 = store.get_space_by_name("alpha")
@@ -44,20 +44,63 @@ H.test("restore recreates row/col split layout with placeholders and zero autost
   H.assert_eq(store.state.sidebar_view, "spaces", "sidebar view restored")
 
   local job_count_after_load = #ctx.mock_jobs.launched
-  -- Opening space tabpage must start zero agents
+  -- Run audit (matching real startup) so dead saved sessions are marked stopped
+  require("womni.review").audit()
+  -- All saved sessions are stopped: opening space tabpage collapses to one clean splash pane with zero autostart
   spaces.ensure_tabpage(sp1, { reuse_current = true })
   local mains = spaces.main_windows(sp1.tabpage)
-  H.assert_true(#mains >= 2, "row layout recreated with >=2 panes")
-  local has_placeholder = false
-  for _, w in ipairs(mains) do
-    local b = vim.api.nvim_win_get_buf(w)
-    if vim.bo[b].filetype == "womni_placeholder" then
-      has_placeholder = true
-    end
-  end
-  H.assert_true(has_placeholder, "stopped slots shown as placeholders")
+  H.assert_eq(#mains, 1, "all-stopped layout collapsed to single splash pane")
+  H.assert_eq(vim.bo[vim.api.nvim_win_get_buf(mains[1])].filetype, "womni_splash", "single pane displays splash")
   H.assert_eq(job_count_after_load, 0, "zero jobs started on restore")
   H.assert_eq(#ctx.mock_jobs.launched, 0, "zero jobs started when opening restored space")
+
+  -- When a real file is in the saved layout alongside a stopped session, the split restores with a styled placeholder card
+  local sp_mix = store.add_space({ name = "mixed", dir = env.space_b })
+  local s_stop = store.add_session({
+    space_id = sp_mix.id,
+    provider = "codex",
+    cwd = env.space_b,
+    native_id = "codex-mix-1",
+    status = "stopped",
+  })
+  local real_file = vim.fs.joinpath(env.space_b, "notes.txt")
+  util.atomic_write_file(real_file, "hello\n")
+  sp_mix.layout = {
+    type = "row",
+    width = 100,
+    height = 30,
+    children = {
+      { type = "leaf", pane = { kind = "file", path = real_file }, width = 50, height = 30 },
+      { type = "leaf", pane = { kind = "session", session_id = s_stop.id }, width = 50, height = 30 },
+    },
+  }
+  spaces.ensure_tabpage(sp_mix)
+  local mix_mains = spaces.main_windows(sp_mix.tabpage)
+  H.assert_true(#mix_mains >= 2, "mixed layout recreated with >=2 panes")
+  local ph_win = nil
+  for _, w in ipairs(mix_mains) do
+    local b = vim.api.nvim_win_get_buf(w)
+    if vim.bo[b].filetype == "womni_placeholder" then
+      ph_win = w
+    end
+  end
+  H.assert_true(ph_win ~= nil, "stopped slot shown as placeholder alongside real file")
+  H.assert_eq(vim.wo[ph_win][0].number, false, "placeholder hides line numbers")
+  H.assert_eq(vim.wo[ph_win][0].fillchars, "eob: ", "placeholder hides eob tildes")
+  H.assert_eq(vim.wo[ph_win][0].statusline, " ", "placeholder uses blank statusline")
+  local ph_txt = table.concat(vim.api.nvim_buf_get_lines(vim.api.nvim_win_get_buf(ph_win), 0, -1, false), "\n")
+  H.assert_contains(ph_txt, "[Enter] Resume", "placeholder shows Resume action")
+  H.assert_contains(ph_txt, "[f] Forget", "placeholder shows Forget action")
+  H.assert_eq(#ctx.mock_jobs.launched, 0, "zero jobs started when opening mixed restored space")
+
+  -- Clean up mixed space tab so subsequent tests see alpha
+  if sp_mix.tabpage and vim.api.nvim_tabpage_is_valid(sp_mix.tabpage) then
+    spaces.switch_space(sp1.id)
+    local mix_tabnr = vim.api.nvim_tabpage_get_number(sp_mix.tabpage)
+    pcall(vim.cmd, mix_tabnr .. "tabclose")
+  end
+  store.state.spaces = vim.tbl_filter(function(s) return s.id ~= sp_mix.id end, store.state.spaces)
+  store.state.sessions[s_stop.id] = nil
 end)
 
 H.test("exact-ID resume commands for two conversations in same directory + agy", function()
@@ -374,6 +417,66 @@ H.test("wave 2 persistence & tmux: unmatched_collapsed false, force save recover
   end)
   H.assert_true(git.is_git_repo(env_w2.space_a), "timeout did not poison is_git_repo cache")
   git.set_runner(nil)
+end)
+
+H.test("phantom files are not snapshotted, stale entries are pruned on restore, and detached live placeholders show Attach", function()
+  local env_p = H.new_temp_env()
+  H.setup_fresh_womni(env_p)
+
+  -- 1. Non-existent file path (e.g. nvim.log_hidden_message) is not saved as { kind = "file" }
+  local sp = spaces.create_space("phantom-sp", env_p.space_a)
+  local w = spaces.main_windows(sp.tabpage)[1]
+  local ghost_buf = vim.api.nvim_create_buf(false, true)
+  vim.bo[ghost_buf].buftype = ""
+  pcall(vim.api.nvim_buf_set_name, ghost_buf, "nvim.log_hidden_message")
+  vim.api.nvim_win_set_buf(w, ghost_buf)
+  local snap = spaces.snapshot_layout(sp)
+  H.assert_eq(snap.pane.kind, "empty", "phantom non-existent file not snapshotted as file")
+
+  -- 2. Stale phantom file + empty leaf in persisted layout are pruned on ensure_tabpage restore
+  local s_live = store.add_session({
+    space_id = sp.id,
+    provider = "agy",
+    cwd = env_p.space_a,
+    native_id = "conv-live-1",
+    status = "idle",
+  })
+  local sp_restore = store.add_space({ name = "pruned-sp", dir = env_p.space_a })
+  sp_restore.layout = {
+    type = "row",
+    width = 120,
+    height = 30,
+    children = {
+      { type = "leaf", pane = { kind = "empty" }, width = 30, height = 30 },
+      { type = "leaf", pane = { kind = "file", path = vim.fs.joinpath(env_p.space_a, "nvim.log_hidden_message") }, width = 45, height = 30 },
+      { type = "leaf", pane = { kind = "session", session_id = s_live.id }, width = 45, height = 30 },
+    },
+  }
+  spaces.ensure_tabpage(sp_restore)
+  local r_mains = spaces.main_windows(sp_restore.tabpage)
+  H.assert_eq(#r_mains, 1, "empty and phantom file leaves pruned on restore")
+  local ph_buf = vim.api.nvim_win_get_buf(r_mains[1])
+  H.assert_eq(vim.bo[ph_buf].filetype, "womni_placeholder", "detached live session uses placeholder card")
+
+  -- 3. Detached live placeholder says detached · idle + [Enter] Attach (not stopped / Forget)
+  local txt1 = table.concat(vim.api.nvim_buf_get_lines(ph_buf, 0, -1, false), "\n")
+  H.assert_contains(txt1, "detached · idle", "detached live placeholder shows detached · idle")
+  H.assert_contains(txt1, "[Enter] Attach", "detached live placeholder shows Attach action")
+  H.assert_not_contains(txt1, "stopped", "detached live placeholder does not say stopped")
+  H.assert_not_contains(txt1, "[f] Forget", "detached live placeholder hides Forget action")
+
+  -- Status updates propagate live via store.notify()
+  s_live.status = "working"
+  store.notify()
+  local txt2 = table.concat(vim.api.nvim_buf_get_lines(ph_buf, 0, -1, false), "\n")
+  H.assert_contains(txt2, "detached · working", "detached placeholder updates on store.notify()")
+
+  -- Stopped session placeholder still shows stopped · resumable and [f] Forget
+  s_live.status = "stopped"
+  store.notify()
+  local txt3 = table.concat(vim.api.nvim_buf_get_lines(ph_buf, 0, -1, false), "\n")
+  H.assert_contains(txt3, "stopped · resumable", "stopped placeholder shows stopped · resumable")
+  H.assert_contains(txt3, "[f] Forget", "stopped placeholder shows Forget action")
 end)
 
 H.summary("test_persistence_resume")

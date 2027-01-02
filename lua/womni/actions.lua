@@ -1061,8 +1061,8 @@ function M.focus_sidebar()
     end)
   end
   ensure_audit_and_poll()
+  spaces.ensure_inline_splash()
   sidebar.open({ focus = true })
-  splash.open_popup({ once = true })
 end
 
 function M.open_splash()
