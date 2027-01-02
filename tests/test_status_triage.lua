@@ -382,6 +382,200 @@ H.test("WomniSetupHooks is idempotent and preserves existing user and herdr hook
   H.assert_true(status_chk.agy.installed)
 end)
 
+H.test("hooks detect exact reporter paths, stale duplicates, Copilot bash keys, and custom filenames", function()
+  local switch_env = H.new_temp_env()
+  local orig_reporter = config.get().reporter_path
+  local orig_hooks = config.get().hooks
+  local ok, err = pcall(function()
+    local quoted_dir = vim.fs.joinpath(switch_env.base, "dir with 'quote'")
+    local quoted_reporter = vim.fs.joinpath(quoted_dir, "womni-report")
+    local other_reporter = vim.fs.joinpath(switch_env.base, "other-checkout", "bin", "womni-report")
+    local custom_reporter = vim.fs.joinpath(switch_env.base, "custom", "my-hook-helper")
+    local missing_reporter = vim.fs.joinpath(switch_env.base, "does-not-exist", "womni-report")
+    local nonexec_reporter = vim.fs.joinpath(switch_env.base, "nonexec", "womni-report")
+    local content = assert(util.read_file(orig_reporter))
+    H.assert_true(util.atomic_write_file(quoted_reporter, content))
+    assert(vim.uv.fs_chmod(quoted_reporter, tonumber("700", 8)))
+    H.assert_true(util.atomic_write_file(other_reporter, content))
+    assert(vim.uv.fs_chmod(other_reporter, tonumber("700", 8)))
+    local strict_wrapper = "#!/bin/sh\n"
+      .. "[ \"$#\" -eq 4 ] && [ \"$1\" = \"--provider\" ] && [ \"$3\" = \"--event\" ] || exit 99\n"
+      .. "printf '{}\\n'\n"
+    H.assert_true(util.atomic_write_file(custom_reporter, strict_wrapper))
+    assert(vim.uv.fs_chmod(custom_reporter, tonumber("700", 8)))
+    H.assert_true(util.atomic_write_file(nonexec_reporter, content))
+    assert(vim.uv.fs_chmod(nonexec_reporter, tonumber("600", 8)))
+
+    config.get().hooks = {
+      codex_path = switch_env.codex_hooks,
+      copilot_path = switch_env.copilot_hooks,
+      claude_path = switch_env.claude_hooks,
+      agy_path = switch_env.agy_hooks,
+    }
+
+    -- Missing or non-executable reporter blocks hook setup without writing files
+    config.get().reporter_path = missing_reporter
+    for name, result in pairs(hooks.setup_all()) do
+      H.assert_false(result.ok, name .. " refused missing reporter")
+      H.assert_contains(result.err, "missing or not executable")
+    end
+    H.assert_false(util.file_exists(switch_env.codex_hooks), "missing reporter did not write codex hooks")
+    config.get().reporter_path = nonexec_reporter
+    for name, result in pairs(hooks.setup_all()) do
+      H.assert_false(result.ok, name .. " refused non-executable reporter")
+      H.assert_contains(result.err, "missing or not executable")
+    end
+    H.assert_false(util.file_exists(switch_env.codex_hooks), "non-executable reporter did not write codex hooks")
+
+    -- Seed non-womni user hooks (including --provider/--event and mentions of womni-report) to confirm preservation
+    util.atomic_write_json(switch_env.codex_hooks, {
+      hooks = {
+        Stop = {
+          { hooks = { { type = "command", command = "my-user-hook" } } },
+          { hooks = { { type = "command", command = "/usr/local/bin/other-tool --provider codex --event Stop" } } },
+          { hooks = { { type = "command", command = "echo \"check womni-report\"" } } },
+        },
+        CustomEvent = {
+          { hooks = { { type = "command", command = "echo \"check womni-report\"" } } },
+        },
+        UserLegacy = {
+          { hooks = { { type = "command", command = "keep-this-user-event" } } },
+        },
+      },
+    })
+
+    -- Install with spaces & apostrophe in reporter path and verify POSIX /bin/sh execution
+    config.get().reporter_path = quoted_reporter
+    for _, result in pairs(hooks.setup_all()) do
+      H.assert_true(result.ok, result.err)
+    end
+    for name, reg in pairs(hooks.check_hooks()) do
+      H.assert_true(reg.installed, name .. " installed for quoted path")
+      H.assert_false(reg.stale, name .. " not stale for quoted path")
+    end
+    local codex_after = util.read_json(switch_env.codex_hooks)
+    H.assert_eq(#codex_after.hooks.Stop, 4, "all 3 user hooks + womni hook preserved")
+    H.assert_eq(codex_after.hooks.Stop[2].hooks[1].command, "/usr/local/bin/other-tool --provider codex --event Stop", "third-party --provider/--event hook preserved")
+    H.assert_eq(codex_after.hooks.Stop[3].hooks[1].command, "echo \"check womni-report\"", "user hook mentioning womni-report on managed event preserved")
+    H.assert_eq(codex_after.hooks.CustomEvent[1].hooks[1].command, "echo \"check womni-report\"", "unrelated unmanaged event mentioning womni-report preserved")
+    H.assert_eq(codex_after.hooks.UserLegacy[1].hooks[1].command, "keep-this-user-event", "unlisted user event preserved")
+    local cmd = codex_after.hooks.Stop[4].hooks[1].command
+    local res = vim.system({ "/bin/sh", "-c", cmd }, {
+      env = { WOMNI_RUN_ID = "", WOMNI_JOURNAL_DIR = "" },
+      text = true,
+    }):wait()
+    H.assert_eq(res.code, 0, res.stderr)
+    H.assert_eq(vim.trim(res.stdout), "{}")
+
+    -- Switching reporter_path marks all providers stale & not installed (including mixed-case lookup)
+    config.get().reporter_path = other_reporter
+    for name, reg in pairs(hooks.check_hooks()) do
+      H.assert_false(reg.installed, name .. " not installed after path switch")
+      H.assert_true(reg.stale, name .. " stale after path switch")
+    end
+    local mixed = hooks.provider_status("Codex")
+    H.assert_false(mixed.installed, "mixed-case Codex not installed after path switch")
+    H.assert_true(mixed.stale, "mixed-case Codex stale after path switch")
+
+    -- Coexisting stale + current entry is flagged stale & not installed
+    config.get().reporter_path = quoted_reporter
+    local codex_json = util.read_json(switch_env.codex_hooks)
+    table.insert(codex_json.hooks.Stop, {
+      hooks = { { type = "command", command = "'" .. other_reporter .. "' --provider codex --event Stop" } },
+    })
+    util.atomic_write_json(switch_env.codex_hooks, codex_json)
+    local dup_status = hooks.provider_status("codex")
+    H.assert_false(dup_status.installed, "coexisting stale+current is not installed")
+    H.assert_true(dup_status.stale, "coexisting stale+current is stale")
+
+    -- Hybrid entry { command = stale, hooks = {} } is detected as stale
+    local clean_codex = util.read_json(switch_env.codex_hooks)
+    table.remove(clean_codex.hooks.Stop)
+    table.insert(clean_codex.hooks.Stop, {
+      command = "'" .. other_reporter .. "' --provider codex --event Stop",
+      hooks = {},
+    })
+    util.atomic_write_json(switch_env.codex_hooks, clean_codex)
+    local hybrid_chk = hooks.provider_status("codex")
+    H.assert_false(hybrid_chk.installed, "hybrid stale entry marks codex not installed")
+    H.assert_true(hybrid_chk.stale, "hybrid stale entry marks codex stale")
+
+    -- Missing type = "command" is rejected
+    clean_codex = util.read_json(switch_env.codex_hooks)
+    table.remove(clean_codex.hooks.Stop)
+    clean_codex.hooks.Stop[4].hooks[1].type = nil
+    util.atomic_write_json(switch_env.codex_hooks, clean_codex)
+    local no_type_chk = hooks.provider_status("codex")
+    H.assert_false(no_type_chk.installed, "missing type=command marks codex not installed")
+    H.assert_true(no_type_chk.stale, "missing type=command marks codex stale")
+
+    -- Copilot hook with current command but stale bash key is flagged stale & not installed
+    local cop_json = util.read_json(switch_env.copilot_hooks)
+    cop_json.hooks.Stop[1].bash = "'" .. other_reporter .. "' --provider copilot --event Stop"
+    util.atomic_write_json(switch_env.copilot_hooks, cop_json)
+    local cop_status = hooks.provider_status("copilot")
+    H.assert_false(cop_status.installed, "copilot stale bash is not installed")
+    H.assert_true(cop_status.stale, "copilot stale bash is stale")
+
+    -- Structural validation for agy: grouped SessionStart and wrong PreToolUse matcher
+    local agy_json = util.read_json(switch_env.agy_hooks)
+    local orig_ss = agy_json.womni.SessionStart
+    agy_json.womni.SessionStart = { { hooks = orig_ss } }
+    util.atomic_write_json(switch_env.agy_hooks, agy_json)
+    local agy_bad_nest = hooks.provider_status("agy")
+    H.assert_false(agy_bad_nest.installed, "grouped agy SessionStart is not installed")
+    H.assert_true(agy_bad_nest.stale, "grouped agy SessionStart is stale")
+
+    agy_json.womni.SessionStart = orig_ss
+    agy_json.womni.PreToolUse[1].matcher = "wrong_matcher"
+    util.atomic_write_json(switch_env.agy_hooks, agy_json)
+    local agy_bad_matcher = hooks.provider_status("agy")
+    H.assert_false(agy_bad_matcher.installed, "wrong agy PreToolUse matcher is not installed")
+    H.assert_true(agy_bad_matcher.stale, "wrong agy PreToolUse matcher is stale")
+
+    -- Strict custom reporter wrapper without 'womni-report' receives only --provider/--event (no --womni)
+    config.get().reporter_path = custom_reporter
+    for _, result in pairs(hooks.setup_all()) do
+      H.assert_true(result.ok, result.err)
+    end
+    -- Repeat setup_all() must be idempotent (no duplicate custom wrapper entries)
+    for _, result in pairs(hooks.setup_all()) do
+      H.assert_true(result.ok, result.err)
+    end
+    local custom_codex = util.read_json(switch_env.codex_hooks)
+    H.assert_eq(#custom_codex.hooks.Stop, 4, "all 3 user hooks preserved + single custom womni hook")
+    local custom_cmd = custom_codex.hooks.Stop[4].hooks[1].command
+    H.assert_true(custom_cmd:find("--womni", 1, true) == nil, "strict custom wrapper does not receive --womni")
+    local wrap_res = vim.system({ "/bin/sh", "-c", custom_cmd }, { text = true }):wait()
+    H.assert_eq(wrap_res.code, 0, "strict custom wrapper executed with exact args: " .. tostring(wrap_res.stderr))
+    H.assert_eq(vim.trim(wrap_res.stdout), "{}")
+    local custom_chk = hooks.provider_status("codex")
+    H.assert_true(custom_chk.installed, "custom wrapper reported installed")
+    H.assert_false(custom_chk.stale, "custom wrapper not stale")
+    H.assert_eq(custom_codex.hooks.Stop[1].hooks[1].command, "my-user-hook", "user hook kept")
+    H.assert_eq(custom_codex.hooks.Stop[2].hooks[1].command, "/usr/local/bin/other-tool --provider codex --event Stop", "third-party hook kept")
+    H.assert_eq(custom_codex.hooks.Stop[3].hooks[1].command, "echo \"check womni-report\"", "womni-report mention kept")
+    H.assert_eq(custom_codex.hooks.CustomEvent[1].hooks[1].command, "echo \"check womni-report\"", "unmanaged event kept")
+
+    -- Nil / empty hook path does not throw
+    local saved_codex_path = config.get().hooks.codex_path
+    config.get().hooks.codex_path = nil
+    local nil_chk = hooks.provider_status("codex")
+    H.assert_false(nil_chk.installed, "nil hook path returns not installed")
+    H.assert_false(nil_chk.stale, "nil hook path returns not stale")
+    config.get().hooks.codex_path = ""
+    local empty_chk = hooks.provider_status("codex")
+    H.assert_false(empty_chk.installed, "empty hook path returns not installed")
+    H.assert_false(empty_chk.stale, "empty hook path returns not stale")
+    config.get().hooks.codex_path = saved_codex_path
+  end)
+  config.get().reporter_path = orig_reporter
+  config.get().hooks = orig_hooks
+  if not ok then
+    error(err, 0)
+  end
+end)
+
 H.test("WomniSetupHooks refuses to overwrite malformed existing JSON hooks", function()
   local bad_codex = vim.fs.joinpath(env.hooks_dir, "bad_codex.json")
   local bad_agy = vim.fs.joinpath(env.hooks_dir, "bad_agy.json")
@@ -1246,6 +1440,464 @@ H.test("Terminal-mode-safe commands and :WomniToggle work cleanly without wrappe
   end
   if not ok_tm then
     error(err_tm, 0)
+  end
+end)
+
+H.test("pre-launch and pre-resume hook prompts and health stale reporting", function()
+  local env_hp = H.new_temp_env()
+  H.setup_fresh_womni(env_hp)
+  local copilot = require("womni.providers.copilot")
+  local orig_select = vim.ui.select
+  local orig_notify = vim.notify
+  local orig_health_warn = vim.health.warn
+  local orig_health_ok = vim.health.ok
+  local orig_health_error = vim.health.error
+  local orig_get_mode = vim.api.nvim_get_mode
+  local orig_list_uis = vim.api.nvim_list_uis
+  local orig_cmd = vim.cmd
+  local orig_reporter = config.get().reporter_path
+
+  local ok_hp, err_hp = pcall(function()
+    local sp = spaces.create_space("hp_proj", env_hp.space_a)
+    local notes = {}
+    local select_calls = {}
+    local next_choice = nil
+
+    vim.notify = function(msg, level)
+      table.insert(notes, { msg = tostring(msg), level = level })
+    end
+    vim.ui.select = function(items, sopts, cb)
+      table.insert(select_calls, { items = items, opts = sopts })
+      if next_choice == nil then
+        cb(nil)
+        return
+      end
+      for _, it in ipairs(items) do
+        if it.id == next_choice then
+          cb(it)
+          return
+        end
+      end
+      cb(nil)
+    end
+
+    -- 1. Missing hooks: Cancel aborts launch and leaves hooks missing
+    actions.reset_hook_warnings()
+    next_choice = "cancel"
+    local c_sess = actions.start_provider("codex", env_hp.space_a, { space = sp, prompt_hooks = true })
+    H.assert_eq(c_sess, nil, "cancel returned nil session")
+    H.assert_eq(#select_calls, 1, "prompted for missing hooks")
+    H.assert_contains(select_calls[1].opts.prompt, "not set up")
+    H.assert_eq(#store.sessions_in_space(sp.id), 0, "cancel did not create session")
+    H.assert_false(hooks.provider_status("codex").installed, "cancel left hooks missing")
+
+    -- 2. Missing hooks: Run :WomniSetupHooks & start installs hooks, notifies, returns (sess, nil)
+    notes = {}
+    select_calls = {}
+    next_choice = "setup"
+    local started_sess, started_err = actions.start_provider("codex", env_hp.space_a, { space = sp, prompt_hooks = true })
+    H.assert_true(started_sess ~= nil, "sync setup returned created session")
+    H.assert_eq(started_err, nil, "sync setup returned nil err")
+    H.assert_eq(#select_calls, 1, "prompted again before setup")
+    H.assert_true(hooks.provider_status("codex").installed, "setup installed codex hooks")
+    local notified_setup = false
+    for _, n in ipairs(notes) do
+      if n.msg:find("womni hooks:", 1, true) then notified_setup = true end
+    end
+    H.assert_true(notified_setup, "user notified after hook setup")
+    local live_sessions = store.sessions_in_space(sp.id)
+    H.assert_eq(#live_sessions, 1, "session started after hook setup")
+    local s1 = live_sessions[1]
+
+    -- 3. Live open_session does NOT prompt even when reporter_path becomes stale
+    local other_reporter = vim.fs.joinpath(env_hp.base, "other", "womni-report")
+    local orig_content = assert(util.read_file(orig_reporter))
+    H.assert_true(util.atomic_write_file(other_reporter, orig_content))
+    assert(vim.uv.fs_chmod(other_reporter, tonumber("700", 8)))
+    config.get().reporter_path = other_reporter
+    actions.reset_hook_warnings()
+    select_calls = {}
+    actions.open_session(s1.id, { prompt_hooks = true })
+    H.assert_eq(#select_calls, 0, "live session attach did not prompt for hooks")
+
+    -- 4. Stopped open_session prompts for stale hooks; Run :WomniSetupHooks & resume returns true
+    s1.status = "stopped"
+    notes = {}
+    select_calls = {}
+    next_choice = "setup"
+    local resumed_ok = actions.open_session(s1.id, { prompt_hooks = true })
+    H.assert_true(resumed_ok, "sync resume returned true")
+    H.assert_eq(#select_calls, 1, "stopped session resume prompted for stale hooks")
+    H.assert_contains(select_calls[1].opts.prompt, "different womni path")
+    H.assert_true(hooks.provider_status("codex").installed, "resume prompt updated hooks to current path")
+    H.assert_false(hooks.provider_status("codex").stale, "hooks no longer stale after resume prompt")
+    H.assert_true(s1.status ~= "stopped", "stopped session resumed after hook update")
+
+    -- 5. Start without updating hooks launches and suppresses repeat prompt for that provider
+    config.get().reporter_path = orig_reporter
+    actions.reset_hook_warnings()
+    select_calls = {}
+    next_choice = "skip"
+    actions.start_provider("codex", env_hp.space_a, { space = sp, prompt_hooks = true })
+    H.assert_eq(#select_calls, 1, "prompted before skip")
+    H.assert_true(hooks.provider_status("codex").stale, "skip left hooks stale")
+    H.assert_eq(#store.sessions_in_space(sp.id), 2, "skip still started session")
+    select_calls = {}
+    actions.start_provider("codex", env_hp.space_a, { space = sp, prompt_hooks = true })
+    H.assert_eq(#select_calls, 0, "skip suppressed repeat prompt for codex")
+
+    -- 6. Non-interactive mode warns via vim.notify with provider label without calling vim.ui.select
+    actions.reset_hook_warnings()
+    notes = {}
+    select_calls = {}
+    actions.start_provider("codex", env_hp.space_a, { space = sp, prompt_hooks = false })
+    H.assert_eq(#select_calls, 0, "non-interactive did not call vim.ui.select")
+    local warned_ni = false
+    for _, n in ipairs(notes) do
+      if n.msg:find("Codex hooks", 1, true)
+        and n.msg:find("different reporter path", 1, true)
+        and n.level == vim.log.levels.WARN
+      then
+        warned_ni = true
+      end
+    end
+    H.assert_true(warned_ni, "non-interactive warned about stale reporter path with label")
+
+    -- 7. health.check() warns on stale hooks and reports ok after setup_all()
+    local health_warns = {}
+    local health_oks = {}
+    local health_errs = {}
+    vim.health.warn = function(msg) table.insert(health_warns, tostring(msg)) end
+    vim.health.ok = function(msg) table.insert(health_oks, tostring(msg)) end
+    vim.health.error = function(msg) table.insert(health_errs, tostring(msg)) end
+    require("womni.health").check()
+    local saw_stale_warn = false
+    for _, w in ipairs(health_warns) do
+      if w:find("different reporter path", 1, true) then saw_stale_warn = true end
+    end
+    H.assert_true(saw_stale_warn, "health.check warned about stale reporter path")
+
+    hooks.setup_all()
+    health_warns = {}
+    health_oks = {}
+    require("womni.health").check()
+    local saw_codex_ok = false
+    for _, o in ipairs(health_oks) do
+      if o:find("codex hooks registered", 1, true) then saw_codex_ok = true end
+    end
+    H.assert_true(saw_codex_ok, "health.check reported codex hooks ok after setup_all")
+
+    -- 8. Malformed JSON hooks file: status.error set, health.error emitted, setup omitted from prompt
+    util.atomic_write_file(env_hp.codex_hooks, "{ broken json")
+    local bad_status = hooks.provider_status("codex")
+    H.assert_false(bad_status.installed, "malformed json not installed")
+    H.assert_true(type(bad_status.error) == "string" and bad_status.error ~= "", "malformed json sets error")
+    health_errs = {}
+    require("womni.health").check()
+    local saw_malformed_err = false
+    for _, e in ipairs(health_errs) do
+      if e:find("codex hooks file unreadable/malformed", 1, true) then saw_malformed_err = true end
+    end
+    H.assert_true(saw_malformed_err, "health.check reported malformed codex hooks error")
+    actions.reset_hook_warnings()
+    select_calls = {}
+    next_choice = "cancel"
+    actions.start_provider("codex", env_hp.space_a, { space = sp, prompt_hooks = true })
+    H.assert_eq(#select_calls, 1, "prompted on malformed json")
+    local has_setup_choice = false
+    for _, it in ipairs(select_calls[1].items) do
+      if it.id == "setup" then has_setup_choice = true end
+    end
+    H.assert_false(has_setup_choice, "malformed json prompt omits setup choice")
+
+    -- 9. Terminal-mode deferral returns nil, nil, runs stopinsert, and restores startinsert on cancel
+    -- Also test failed setup race restoring startinsert and warning
+    assert(vim.uv.fs_unlink(env_hp.codex_hooks))
+    local t_buf = vim.api.nvim_create_buf(false, true)
+    local t_job = vim.api.nvim_buf_call(t_buf, function()
+      return vim.fn.jobstart({ "sh", "-c", "sleep 5" }, { term = true })
+    end)
+    vim.api.nvim_set_current_buf(t_buf)
+    local fake_mode = "t"
+    local cmds = {}
+    vim.api.nvim_get_mode = function() return { mode = fake_mode } end
+    vim.cmd = function(c)
+      table.insert(cmds, c)
+      if c == "stopinsert" then fake_mode = "n" end
+      if c == "startinsert" then fake_mode = "t" end
+    end
+    actions.reset_hook_warnings()
+    select_calls = {}
+    next_choice = "cancel"
+    local t_r1, t_r2 = actions.start_provider("codex", env_hp.space_a, { space = sp, prompt_hooks = true })
+    H.assert_eq(t_r1, nil, "terminal deferral did not return true")
+    H.assert_eq(t_r2, nil, "terminal deferral returned nil err")
+    H.assert_true(vim.wait(500, function() return #select_calls == 1 and cmds[#cmds] == "startinsert" end, 10),
+      "terminal-mode cancel ran prompt and restored startinsert")
+
+    -- Race: file becomes malformed between status check and setup callback
+    fake_mode = "t"
+    cmds = {}
+    notes = {}
+    select_calls = {}
+    vim.ui.select = function(items, sopts, cb)
+      table.insert(select_calls, { items = items, opts = sopts })
+      util.atomic_write_file(env_hp.codex_hooks, "{ corrupted during prompt")
+      for _, it in ipairs(items) do
+        if it.id == "setup" then cb(it); return end
+      end
+      cb(nil)
+    end
+    local count_before_race = #store.sessions_in_space(sp.id)
+    actions.reset_hook_warnings()
+    actions.start_provider("codex", env_hp.space_a, { space = sp, prompt_hooks = true })
+    H.assert_true(vim.wait(500, function() return #select_calls == 1 and cmds[#cmds] == "startinsert" end, 10),
+      "failed setup in terminal mode restored startinsert")
+    H.assert_eq(#store.sessions_in_space(sp.id), count_before_race, "failed setup aborted launch")
+    local saw_warn_setup = false
+    for _, n in ipairs(notes) do
+      if n.msg:find("womni hooks:", 1, true) and n.level == vim.log.levels.WARN then
+        saw_warn_setup = true
+      end
+    end
+    H.assert_true(saw_warn_setup, "setup_hooks notified WARN on malformed file")
+
+    -- Restore terminal mocks and clean malformed file
+    vim.api.nvim_get_mode = orig_get_mode
+    vim.cmd = orig_cmd
+    if t_job and t_job > 0 then pcall(vim.fn.jobstop, t_job) end
+    if vim.api.nvim_buf_is_valid(t_buf) then pcall(vim.api.nvim_buf_delete, t_buf, { force = true }) end
+    assert(vim.uv.fs_unlink(env_hp.codex_hooks))
+
+    -- 10. Async vim.ui.select: deleting explicit opts.space before callback aborts cleanly
+    local bg_sp = spaces.create_space("bg_ephemeral", env_hp.space_b)
+    local async_cb = nil
+    vim.ui.select = function(items, sopts, cb)
+      async_cb = function()
+        for _, it in ipairs(items) do
+          if it.id == "skip" then cb(it); return end
+        end
+        cb(nil)
+      end
+    end
+    notes = {}
+    actions.reset_hook_warnings()
+    local a_r1, a_r2 = actions.start_provider("codex", env_hp.space_b, { space = bg_sp, prompt_hooks = true })
+    H.assert_eq(a_r1, nil, "async start_provider returned nil session")
+    H.assert_eq(a_r2, nil, "async start_provider returned nil err")
+    actions.delete_space(bg_sp.id, { force = true })
+    async_cb()
+    H.assert_eq(#store.sessions_in_space(bg_sp.id), 0, "deleted space did not spawn orphan session")
+    local saw_missing_sp = false
+    for _, n in ipairs(notes) do
+      if n.msg:find("target space no longer exists", 1, true) then saw_missing_sp = true end
+    end
+    H.assert_true(saw_missing_sp, "warned when explicit target space was deleted during prompt")
+
+    -- 11. resume_copilot_session chains session pick -> hook prompt
+    hooks.setup_all()
+    config.get().reporter_path = vim.fs.joinpath(env_hp.base, "other", "womni-report")
+    copilot.set_list_runner(function()
+      return {
+        code = 0,
+        stdout = vim.json.encode({
+          sessions = {
+            {
+              resumeId = "cop-hook-prompt-id",
+              name = "Prompted Copilot",
+              cwd = env_hp.space_a,
+              modifiedAt = "2026-05-10T03:00:00Z",
+            },
+          },
+        }),
+        stderr = "",
+      }
+    end)
+    local cop_selects = {}
+    vim.ui.select = function(items, sopts, cb)
+      table.insert(cop_selects, sopts.prompt)
+      if sopts.prompt:find("Resume Copilot session", 1, true) then
+        cb(items[1])
+      else
+        for _, it in ipairs(items) do
+          if it.id == "cancel" then cb(it); return end
+        end
+        cb(nil)
+      end
+    end
+    actions.reset_hook_warnings()
+    actions.resume_copilot_session(sp.id, { prompt_hooks = true })
+    H.assert_eq(#cop_selects, 2, "resume_copilot_session chained session pick -> hook prompt")
+    H.assert_contains(cop_selects[2], "Copilot hooks")
+    copilot.set_list_runner(nil)
+
+    -- 12. Placeholder <CR> resume triggers hook prompt when UI list is non-empty
+    config.get().reporter_path = orig_reporter
+    hooks.setup_all()
+    config.get().reporter_path = vim.fs.joinpath(env_hp.base, "other", "womni-report")
+    s1.status = "stopped"
+    s1.bufnr = nil
+    local pbuf = spaces.get_or_create_placeholder(s1)
+    vim.api.nvim_list_uis = function() return { { width = 80, height = 24 } } end
+    local ph_selects = {}
+    vim.ui.select = function(items, sopts, cb)
+      table.insert(ph_selects, sopts.prompt)
+      for _, it in ipairs(items) do
+        if it.id == "cancel" then cb(it); return end
+      end
+      cb(nil)
+    end
+    actions.reset_hook_warnings()
+    local cr_map = nil
+    for _, km in ipairs(vim.api.nvim_buf_get_keymap(pbuf, "n")) do
+      if km.lhs == "<CR>" then cr_map = km end
+    end
+    H.assert_true(cr_map ~= nil and cr_map.callback ~= nil, "placeholder buffer has <CR> keymap")
+    cr_map.callback()
+    H.assert_eq(#ph_selects, 1, "placeholder <CR> triggered hook prompt")
+    H.assert_eq(s1.status, "stopped", "cancelling placeholder hook prompt kept session stopped")
+
+    -- 13. Implicit original Space deleted during async prompt aborts; relative "." cwd captured pre-prompt
+    vim.api.nvim_list_uis = orig_list_uis
+    config.get().reporter_path = orig_reporter
+    hooks.setup_all()
+    local sp_orig = spaces.create_space("sp_orig", env_hp.space_a)
+    local sp_other = spaces.create_space("sp_other", env_hp.space_b)
+    local orig_cwd_dir = vim.fn.getcwd()
+    local ok_cwd, err_cwd = pcall(function()
+      -- Part A: switch away & delete implicit original Space while prompt is pending
+      spaces.switch_space(sp_orig.id, { focus_last = false })
+      vim.fn.chdir(env_hp.space_a)
+      config.get().reporter_path = other_reporter
+      local pending_cb = nil
+      vim.ui.select = function(items, _sopts, cb)
+        pending_cb = function()
+          for _, it in ipairs(items) do
+            if it.id == "skip" then cb(it); return end
+          end
+          cb(nil)
+        end
+      end
+      notes = {}
+      actions.reset_hook_warnings()
+      actions.start_provider("codex", ".", { prompt_hooks = true })
+      spaces.switch_space(sp_other.id, { focus_last = false })
+      vim.fn.chdir(env_hp.space_b)
+      actions.delete_space(sp_orig.id, { force = true })
+      local other_count_before = #store.sessions_in_space(sp_other.id)
+      pending_cb()
+      H.assert_eq(#store.sessions_in_space(sp_other.id), other_count_before, "deleted implicit original Space did not redirect into active Space")
+      local saw_orig_missing = false
+      for _, n in ipairs(notes) do
+        if n.msg:find("target space no longer exists", 1, true) then saw_orig_missing = true end
+      end
+      H.assert_true(saw_orig_missing, "warned when implicit original Space disappeared during prompt")
+
+      -- Part B: relative "." cwd resolves against pre-prompt directory even after switching tabs/cwd
+      local sp_keep = spaces.create_space("sp_keep", env_hp.space_a)
+      spaces.switch_space(sp_keep.id, { focus_last = false })
+      vim.fn.chdir(env_hp.space_a)
+      pending_cb = nil
+      actions.reset_hook_warnings()
+      actions.start_provider("codex", ".", { prompt_hooks = true })
+      spaces.switch_space(sp_other.id, { focus_last = false })
+      vim.fn.chdir(env_hp.space_b)
+      pending_cb()
+      local keep_sessions = store.sessions_in_space(sp_keep.id)
+      H.assert_eq(#keep_sessions, 1, "session launched in original Space")
+      H.assert_eq(keep_sessions[1].cwd, util.normalize_dir(env_hp.space_a), "relative '.' cwd resolved before Space switch")
+    end)
+    vim.fn.chdir(orig_cwd_dir)
+    if not ok_cwd then
+      error(err_cwd, 0)
+    end
+
+    -- 14. Two pending Copilot resume prompts for the same resumeId create only one session
+    config.get().reporter_path = orig_reporter
+    hooks.setup_all()
+    config.get().reporter_path = other_reporter
+    copilot.set_list_runner(function()
+      return {
+        code = 0,
+        stdout = vim.json.encode({
+          sessions = {
+            {
+              resumeId = "cop-dedup-id",
+              name = "Dedup Copilot",
+              cwd = env_hp.space_a,
+              modifiedAt = "2026-05-10T03:00:00Z",
+            },
+          },
+        }),
+        stderr = "",
+      }
+    end)
+    local queued_confirm = {}
+    vim.ui.select = function(items, sopts, cb)
+      if sopts.prompt:find("Resume Copilot session", 1, true) then
+        cb(items[1])
+      else
+        table.insert(queued_confirm, function()
+          for _, it in ipairs(items) do
+            if it.id == "skip" then cb(it); return end
+          end
+          cb(nil)
+        end)
+      end
+    end
+    actions.reset_hook_warnings()
+    actions.resume_copilot_session(sp.id, { prompt_hooks = true })
+    actions.resume_copilot_session(sp.id, { prompt_hooks = true })
+    H.assert_eq(#queued_confirm, 2, "two Copilot hook prompts queued")
+    queued_confirm[1]()
+    queued_confirm[2]()
+    local dedup_count = 0
+    for _, s in ipairs(store.all_sessions()) do
+      if s.native_id == "cop-dedup-id" then dedup_count = dedup_count + 1 end
+    end
+    H.assert_eq(dedup_count, 1, "confirming both pending Copilot resumes created only one session")
+    copilot.set_list_runner(nil)
+
+    -- 15. Missing reporter executable blocks setup & launch when choosing setup
+    local missing_rep = vim.fs.joinpath(env_hp.base, "no-such-dir", "womni-report")
+    assert(vim.uv.fs_unlink(env_hp.codex_hooks))
+    config.get().reporter_path = missing_rep
+    vim.ui.select = function(items, _sopts, cb)
+      for _, it in ipairs(items) do
+        if it.id == "setup" then cb(it); return end
+      end
+      cb(nil)
+    end
+    notes = {}
+    actions.reset_hook_warnings()
+    local before_miss = #store.sessions_in_space(sp.id)
+    local m_r1, m_r2 = actions.start_provider("codex", env_hp.space_a, { space = sp, prompt_hooks = true })
+    H.assert_eq(m_r1, nil, "missing reporter setup did not start session")
+    H.assert_eq(m_r2, nil, "missing reporter setup returned nil err")
+    H.assert_eq(#store.sessions_in_space(sp.id), before_miss, "missing reporter did not add session")
+    H.assert_false(util.file_exists(env_hp.codex_hooks), "missing reporter did not write codex hooks")
+    local saw_miss_warn = false
+    for _, n in ipairs(notes) do
+      if n.msg:find("missing or not executable", 1, true) and n.level == vim.log.levels.WARN then
+        saw_miss_warn = true
+      end
+    end
+    H.assert_true(saw_miss_warn, "setup warned about missing reporter executable")
+  end)
+
+  copilot.set_list_runner(nil)
+  vim.ui.select = orig_select
+  vim.notify = orig_notify
+  vim.health.warn = orig_health_warn
+  vim.health.ok = orig_health_ok
+  vim.health.error = orig_health_error
+  vim.api.nvim_get_mode = orig_get_mode
+  vim.api.nvim_list_uis = orig_list_uis
+  vim.cmd = orig_cmd
+  config.get().reporter_path = orig_reporter
+  actions.reset_hook_warnings()
+  if not ok_hp then
+    error(err_hp, 0)
   end
 end)
 

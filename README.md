@@ -57,6 +57,8 @@ Using [`lazy.nvim`](https://github.com/folke/lazy.nvim):
 3. Run `:checkhealth womni` to verify `tmux`, `python3`, `focus-events`, installed CLIs, and hook registration.
 4. Press `a` or `+` in the sidebar (or click `[+]`, or press `<M-a>`) to start an agent or shell.
 
+When starting or resuming an agent, Womni checks that the provider's hooks are registered for the current plugin path and prompts to run `:WomniSetupHooks` if they are missing or point to a different install (such as switching between a GitHub install and a local checkout).
+
 ## Keybindings & Mouse
 
 ### Global
@@ -113,7 +115,7 @@ Using [`lazy.nvim`](https://github.com/folke/lazy.nvim):
 ### Safety & Privacy
 
 - Uses a dedicated private tmux socket (`-L womni`) and never touches your personal tmux server or sessions.
-- Never modifies hook configs on startup — hooks are written only when you run `:WomniSetupHooks`, preserving existing user hook entries.
+- Never modifies hook configs on startup — hooks are written only when you run `:WomniSetupHooks` or confirm the hook setup prompt, preserving existing user hook entries.
 - `bin/womni-report` only records event names and minimal IDs/tool names — never prompt text or tool payloads.
 
 ## Configuration

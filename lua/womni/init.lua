@@ -61,7 +61,7 @@ local function wire_callbacks()
     sync_tab = sidebar.sync_tab,
   })
   spaces.set_placeholder_resume_fn(function(sess)
-    terminal.open_session(sess)
+    actions.open_session(sess.id)
   end)
   spaces.set_placeholder_forget_fn(function(sess)
     actions.forget_stopped(sess.id)

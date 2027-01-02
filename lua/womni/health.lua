@@ -137,7 +137,7 @@ function M.check()
   end
 
   local rpath = opts.reporter_path
-  if rpath and util.file_exists(rpath) and util.is_executable(rpath) then
+  if rpath and util.file_exists(rpath) and vim.uv.fs_access(rpath, "X") == true then
     health.ok("womni-report executable: " .. rpath)
   else
     health.error("womni-report missing or not executable: " .. tostring(rpath))
@@ -149,6 +149,10 @@ function M.check()
     local info = hstatus[name]
     if info and info.installed then
       health.ok(name .. " hooks registered: " .. info.path)
+    elseif info and info.error then
+      health.error(name .. " hooks file unreadable/malformed (" .. tostring(info.error) .. "): " .. tostring(info.path))
+    elseif info and info.stale then
+      health.warn(name .. " hooks in " .. info.path .. " are outdated or point to a different reporter path. Run :WomniSetupHooks to update them.")
     else
       health.warn(name .. " hooks not completely registered (run :WomniSetupHooks): " .. tostring(info and info.path))
     end

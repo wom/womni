@@ -489,42 +489,140 @@ local function ensure_audit_and_poll(opts)
   return first_audit, audit_res
 end
 
+local function ensure_provider_hooks(provider, opts, on_continue, pre, deferred)
+  local key = type(provider) == "string" and provider:lower() or ""
+  if key == "" or key == "shell" or warned_hook_providers[key] then
+    return on_continue()
+  end
+  local registration = hooks.provider_status(key)
+  if registration.installed then
+    return on_continue()
+  end
+  local pmeta = providers.provider_meta(key)
+  local interactive = (#vim.api.nvim_list_uis() > 0)
+  if opts and opts.prompt_hooks ~= nil then
+    interactive = opts.prompt_hooks == true
+  end
+  if not interactive then
+    warned_hook_providers[key] = true
+    if registration.error then
+      vim.notify(
+        string.format("womni: %s hooks file is unreadable/malformed (%s).", pmeta.label, tostring(registration.error)),
+        vim.log.levels.WARN
+      )
+    else
+      local problem = registration.stale and "are outdated or point to a different reporter path" or "are not set up"
+      vim.notify(string.format("womni: %s hooks %s. Run :WomniSetupHooks.", pmeta.label, problem), vim.log.levels.WARN)
+    end
+    return on_continue()
+  end
+  if not deferred and in_terminal_mode() then
+    run_out_of_terminal(function(origin_pre)
+      ensure_provider_hooks(key, opts, on_continue, origin_pre, true)
+    end)
+    return nil, nil
+  end
+  local is_resume = (opts and opts.is_resume == true)
+  local verb = is_resume and "resume" or "start"
+  local verb_ing = is_resume and "resuming" or "starting"
+  local verb_cap = is_resume and "Resume" or "Start"
+  local prompt
+  local choices
+  if registration.error then
+    prompt = string.format("%s hooks file is malformed (%s) — %s anyway?", pmeta.label, tostring(registration.error), verb)
+    choices = {
+      { id = "skip", label = verb_cap .. " without updating hooks" },
+      { id = "cancel", label = "Cancel" },
+    }
+  else
+    prompt = registration.stale
+      and string.format("%s hooks are outdated or point to a different womni path — run :WomniSetupHooks before %s?", pmeta.label, verb_ing)
+      or string.format("%s hooks are not set up — run :WomniSetupHooks before %s?", pmeta.label, verb_ing)
+    choices = {
+      { id = "setup", label = "Run :WomniSetupHooks & " .. verb },
+      { id = "skip", label = verb_cap .. " without updating hooks" },
+      { id = "cancel", label = "Cancel" },
+    }
+  end
+  local sync_done = false
+  local sync_r1, sync_r2 = nil, nil
+  vim.ui.select(choices, {
+    prompt = prompt,
+    format_item = function(item) return item.label end,
+  }, function(choice)
+    if not choice or choice.id == "cancel" then
+      restore_terminal_if_origin(pre)
+      return
+    end
+    if choice.id == "setup" then
+      local res = M.setup_hooks()
+      if res[key] and not res[key].ok then
+        vim.notify(
+          string.format("womni: %s hook setup failed; fix %s or retry without updating hooks.", key, tostring(res[key].path)),
+          vim.log.levels.WARN
+        )
+        restore_terminal_if_origin(pre)
+        return
+      end
+      sync_r1, sync_r2 = on_continue()
+      sync_done = true
+    elseif choice.id == "skip" then
+      warned_hook_providers[key] = true
+      sync_r1, sync_r2 = on_continue()
+      sync_done = true
+    end
+  end)
+  if sync_done then
+    return sync_r1, sync_r2
+  end
+  return nil, nil
+end
+
 function M.start_provider(provider, cwd, opts)
   opts = opts or {}
-  local sp = opts.space or store.get_active_space()
-  if not sp then
-    sp = spaces.create_space(vim.fs.basename(cwd or vim.fn.getcwd()), cwd or vim.fn.getcwd())
-  end
-  if not sp then
-    return nil, "could not create space"
-  end
-  local sess, err = terminal.start_session({
-    space = sp,
-    provider = provider,
-    cwd = cwd,
-    force_split = opts.force_split,
-    split_cmd = opts.split_cmd,
-    target_win = opts.target_win,
-    enter_insert = opts.enter_insert,
-  })
-  if err then
-    vim.notify("womni: " .. tostring(err), sess and vim.log.levels.WARN or vim.log.levels.ERROR)
-    if not sess then
-      return nil, err
+  local resolved_cwd = (type(cwd) == "string" and cwd ~= "") and util.normalize_dir(cwd) or nil
+  local fallback_cwd = resolved_cwd or util.normalize_dir(vim.fn.getcwd())
+  local explicit_space = (type(opts.space) == "table" and opts.space.id ~= nil)
+  local init_sp = opts.space or store.get_active_space()
+  local target_sp_id = (type(init_sp) == "table" and init_sp.id) or nil
+  return ensure_provider_hooks(provider, opts, function()
+    local sp
+    if target_sp_id ~= nil then
+      sp = store.get_space(target_sp_id)
+      if not sp then
+        vim.notify("womni: target space no longer exists", vim.log.levels.WARN)
+        return nil, "target space no longer exists"
+      end
+      if explicit_space and store.state.active_space_id ~= sp.id then
+        spaces.switch_space(sp.id, { focus_last = false })
+      end
+    else
+      sp = store.get_active_space()
+      if not sp then
+        sp = spaces.create_space(vim.fs.basename(fallback_cwd), fallback_cwd)
+      end
     end
-  end
-  if (provider == "codex" or provider == "copilot" or provider == "claude" or provider == "agy")
-    and not warned_hook_providers[provider]
-    and not hooks.is_provider_installed(provider)
-  then
-    warned_hook_providers[provider] = true
-    vim.notify(
-      string.format("womni: %s hooks missing or outdated — run :WomniSetupHooks", provider),
-      vim.log.levels.WARN
-    )
-  end
-  ensure_audit_and_poll({ skip_switch = true })
-  return sess, err
+    if not sp then
+      return nil, "could not create space"
+    end
+    local sess, err = terminal.start_session({
+      space = sp,
+      provider = provider,
+      cwd = resolved_cwd,
+      force_split = opts.force_split,
+      split_cmd = opts.split_cmd,
+      target_win = opts.target_win,
+      enter_insert = opts.enter_insert,
+    })
+    if err then
+      vim.notify("womni: " .. tostring(err), sess and vim.log.levels.WARN or vim.log.levels.ERROR)
+      if not sess then
+        return nil, err
+      end
+    end
+    ensure_audit_and_poll({ skip_switch = true })
+    return sess, err
+  end)
 end
 
 function M.open_session(session_id, opts)
@@ -532,11 +630,21 @@ function M.open_session(session_id, opts)
   if not sess then
     return false
   end
-  local ok, err = terminal.open_session(sess, opts)
-  if not ok and err then
-    vim.notify("womni: " .. tostring(err), vim.log.levels.WARN)
+  local function proceed()
+    local cur = store.get_session(session_id)
+    if not cur then
+      return false
+    end
+    local ok, err = terminal.open_session(cur, opts)
+    if not ok and err then
+      vim.notify("womni: " .. tostring(err), vim.log.levels.WARN)
+    end
+    return ok
   end
-  return ok
+  if sess.status == "stopped" then
+    return ensure_provider_hooks(sess.provider, vim.tbl_extend("force", opts or {}, { is_resume = true }), proceed) == true
+  end
+  return proceed()
 end
 
 function M.resume_copilot_session(space_id, opts)
@@ -548,8 +656,8 @@ function M.resume_copilot_session(space_id, opts)
   end
   local copilot = require("womni.providers.copilot")
   local sp = resolve_space(space_id)
-  local sp_id = sp and sp.id or nil
-  local cwd = (sp and sp.dir) or vim.fn.getcwd()
+  local target_sp_id = sp and sp.id or nil
+  local cwd = util.normalize_dir((sp and sp.dir) or vim.fn.getcwd())
   copilot.list_saved_sessions({ cwd = cwd, all = opts.all }, function(sessions, err)
     if not sessions then
       vim.notify("womni: " .. tostring(err or "failed to list Copilot sessions"), vim.log.levels.WARN)
@@ -589,33 +697,51 @@ function M.resume_copilot_session(space_id, opts)
           return
         end
       end
-      local target_sp = (sp_id and store.get_space(sp_id)) or store.get_active_space()
-      if not target_sp then
-        target_sp = spaces.create_space(vim.fs.basename(picked.cwd or cwd), picked.cwd or cwd)
-      end
-      if not target_sp then
-        return
-      end
-      local label = (type(picked.name) == "string" and picked.name ~= "") and picked.name or nil
-      local sess, serr = terminal.start_session({
-        space = target_sp,
-        provider = "copilot",
-        cwd = (type(picked.cwd) == "string" and picked.cwd ~= "") and picked.cwd or target_sp.dir,
-        native_id = picked.resumeId,
-        resume = true,
-        label = label,
-        force_split = opts.force_split,
-        split_cmd = opts.split_cmd,
-        target_win = opts.target_win,
-        enter_insert = opts.enter_insert,
-      })
-      if serr then
-        vim.notify("womni: " .. tostring(serr), sess and vim.log.levels.WARN or vim.log.levels.ERROR)
-        if not sess then
+      local resolved_picked_cwd = (type(picked.cwd) == "string" and picked.cwd ~= "") and util.normalize_dir(picked.cwd) or nil
+      ensure_provider_hooks("copilot", vim.tbl_extend("force", opts or {}, { is_resume = true }), function()
+        for _, existing in ipairs(store.all_sessions()) do
+          if existing.native_id == picked.resumeId then
+            M.open_session(existing.id, opts)
+            return
+          end
+        end
+        local target_sp
+        if target_sp_id ~= nil then
+          target_sp = store.get_space(target_sp_id)
+          if not target_sp then
+            vim.notify("womni: target space no longer exists", vim.log.levels.WARN)
+            return
+          end
+        else
+          target_sp = store.get_active_space()
+          if not target_sp then
+            target_sp = spaces.create_space(vim.fs.basename(resolved_picked_cwd or cwd), resolved_picked_cwd or cwd)
+          end
+        end
+        if not target_sp then
           return
         end
-      end
-      ensure_audit_and_poll({ skip_switch = true })
+        local label = (type(picked.name) == "string" and picked.name ~= "") and picked.name or nil
+        local sess, serr = terminal.start_session({
+          space = target_sp,
+          provider = "copilot",
+          cwd = resolved_picked_cwd or target_sp.dir,
+          native_id = picked.resumeId,
+          resume = true,
+          label = label,
+          force_split = opts.force_split,
+          split_cmd = opts.split_cmd,
+          target_win = opts.target_win,
+          enter_insert = opts.enter_insert,
+        })
+        if serr then
+          vim.notify("womni: " .. tostring(serr), sess and vim.log.levels.WARN or vim.log.levels.ERROR)
+          if not sess then
+            return
+          end
+        end
+        ensure_audit_and_poll({ skip_switch = true })
+      end)
     end)
   end)
 end
@@ -1442,18 +1568,20 @@ end
 function M.setup_hooks(opts)
   local res = hooks.setup_all(opts)
   warned_hook_providers = {}
+  local has_err = false
   local msgs = {}
   for name, r in pairs(res) do
     if r.ok then
       table.insert(msgs, name .. ": ok")
     else
+      has_err = true
       table.insert(msgs, name .. ": " .. tostring(r.err))
     end
   end
   table.sort(msgs)
   splash.invalidate_hooks_cache()
   splash.render_all()
-  vim.notify("womni hooks: " .. table.concat(msgs, ", "), vim.log.levels.INFO)
+  vim.notify("womni hooks: " .. table.concat(msgs, ", "), has_err and vim.log.levels.WARN or vim.log.levels.INFO)
   return res
 end
 

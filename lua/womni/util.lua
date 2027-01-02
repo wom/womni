@@ -230,6 +230,9 @@ function M.atomic_write_json(path, tbl)
 end
 
 function M.read_file(path)
+  if type(path) ~= "string" or path == "" then
+    return nil, "invalid path"
+  end
   local fd, open_err = vim.uv.fs_open(path, "r", tonumber("600", 8))
   if not fd then
     return nil, open_err

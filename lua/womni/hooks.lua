@@ -51,13 +51,23 @@ local AGY_EVENTS = {
   { event = "Stop", grouped = false },
 }
 
+local registrations = {
+  codex = { key = "hooks", events = CODEX_EVENTS, grouped = true },
+  copilot = { key = "hooks", events = COPILOT_EVENTS, grouped = false },
+  claude = { key = "hooks", events = CLAUDE_EVENTS, grouped = true, matcher = "" },
+  agy = { key = "womni", specs = AGY_EVENTS },
+}
+
+local function posix_shell_quote(path)
+  return "'" .. tostring(path):gsub("'", "'\\''") .. "'"
+end
+
+local function reporter_prefix()
+  return posix_shell_quote(config.get().reporter_path or "womni-report") .. " --provider "
+end
+
 local function reporter_cmd(provider, event_name)
-  local rpath = config.get().reporter_path or "womni-report"
-  local escaped = vim.fn.shellescape(rpath)
-  if event_name then
-    return string.format("%s --provider %s --event %s", escaped, provider, event_name)
-  end
-  return string.format("%s --provider %s", escaped, provider)
+  return reporter_prefix() .. provider .. " --event " .. event_name
 end
 
 local function is_json_object(tbl)
@@ -82,44 +92,88 @@ local function resolve_write_target(target)
   return target
 end
 
-local function cmd_has_marker(cmd, marker)
-  return type(cmd) == "string" and cmd:find(marker, 1, true) ~= nil
+local function validate_reporter_executable()
+  local rpath = config.get().reporter_path
+  if type(rpath) ~= "string" or rpath == "" or not util.file_exists(rpath) or vim.uv.fs_access(rpath, "X") ~= true then
+    return false, "womni-report missing or not executable: " .. tostring(rpath)
+  end
+  return true, nil
 end
 
-local function is_leaf_womni_hook(h, marker)
+local function write_hooks(target, data)
+  local ok_rep, rep_err = validate_reporter_executable()
+  if not ok_rep then
+    return false, rep_err
+  end
+  return util.atomic_write_json(resolve_write_target(target), data)
+end
+
+local function parse_leading_token(cmd)
+  if type(cmd) ~= "string" then
+    return nil, nil
+  end
+  local s = cmd:match("^%s*(.*)$")
+  if s == "" then
+    return nil, nil
+  end
+  if s:sub(1, 1) == "'" then
+    local buf = {}
+    local i = 2
+    local len = #s
+    while i <= len do
+      local ch = s:sub(i, i)
+      if ch == "'" then
+        if s:sub(i + 1, i + 3) == "\\''" then
+          table.insert(buf, "'")
+          i = i + 4
+        else
+          local rest = s:sub(i + 1)
+          if rest == "" or rest:match("^%s") then
+            return table.concat(buf), rest:match("^%s*(.*)$")
+          end
+          return nil, nil
+        end
+      else
+        table.insert(buf, ch)
+        i = i + 1
+      end
+    end
+    return nil, nil
+  end
+  local exe, rest = s:match("^(%S+)%s*(.*)$")
+  return exe, rest
+end
+
+local function is_womni_command(cmd)
+  local exe, rest = parse_leading_token(cmd)
+  if not exe or not rest then
+    return false
+  end
+  local prov = rest:match("^%-%-provider%s+(%a+)%s*$")
+    or rest:match("^%-%-provider%s+(%a+)%s+%-%-event%s+[A-Za-z0-9_%-]+%s*$")
+  if not prov or not registrations[prov] then
+    return false
+  end
+  local cur_rpath = config.get().reporter_path
+  return exe:find(MARKER, 1, true) ~= nil
+    or (type(cur_rpath) == "string" and cur_rpath ~= "" and exe == cur_rpath)
+end
+
+local function is_any_womni_leaf(h)
   if type(h) ~= "table" then
     return false
   end
-  return cmd_has_marker(h.command, marker) or cmd_has_marker(h.bash, marker)
+  return is_womni_command(h.command) or is_womni_command(h.bash)
 end
 
-local function is_womni_entry(entry, marker)
-  local m = marker or MARKER
-  if type(entry) ~= "table" then
+local function is_current_leaf(h, provider, expected_cmd)
+  if type(h) ~= "table" or h.type ~= "command" then
     return false
   end
-  if is_leaf_womni_hook(entry, m) then
-    return true
+  if provider == "copilot" then
+    return h.bash == expected_cmd and h.command == expected_cmd
   end
-  if type(entry.hooks) == "table" then
-    for _, h in ipairs(entry.hooks) do
-      if is_leaf_womni_hook(h, m) then
-        return true
-      end
-    end
-  end
-  return false
-end
-
-local function is_current_womni_entry(entry)
-  local rpath = config.get().reporter_path
-  if not is_womni_entry(entry, MARKER) then
-    return false
-  end
-  if type(rpath) == "string" and rpath ~= "" then
-    return is_womni_entry(entry, rpath)
-  end
-  return true
+  return h.command == expected_cmd
 end
 
 local function filter_non_womni(list)
@@ -127,12 +181,15 @@ local function filter_non_womni(list)
   if type(list) ~= "table" then
     return out
   end
+  local function is_reporter(hook)
+    return is_any_womni_leaf(hook)
+  end
   for _, entry in ipairs(list) do
-    if type(entry) == "table" and not is_leaf_womni_hook(entry, MARKER) and type(entry.hooks) == "table" then
+    if type(entry) == "table" and not is_reporter(entry) and type(entry.hooks) == "table" then
       local kept_hooks = {}
       local removed = false
       for _, h in ipairs(entry.hooks) do
-        if is_leaf_womni_hook(h, MARKER) then
+        if is_reporter(h) then
           removed = true
         else
           table.insert(kept_hooks, h)
@@ -147,7 +204,7 @@ local function filter_non_womni(list)
           table.insert(out, entry)
         end
       end
-    elseif not is_womni_entry(entry, MARKER) then
+    elseif not is_reporter(entry) then
       table.insert(out, entry)
     end
   end
@@ -179,7 +236,7 @@ function M.setup_codex(path)
     })
     existing.hooks[ev] = entries
   end
-  return util.atomic_write_json(resolve_write_target(target), existing)
+  return write_hooks(target, existing)
 end
 
 function M.setup_copilot(path)
@@ -208,7 +265,7 @@ function M.setup_copilot(path)
     })
     existing.hooks[ev] = entries
   end
-  return util.atomic_write_json(resolve_write_target(target), existing)
+  return write_hooks(target, existing)
 end
 
 function M.setup_claude(path)
@@ -237,7 +294,7 @@ function M.setup_claude(path)
     })
     existing.hooks[ev] = entries
   end
-  return util.atomic_write_json(resolve_write_target(target), existing)
+  return write_hooks(target, existing)
 end
 
 function M.setup_agy(path)
@@ -268,7 +325,7 @@ function M.setup_agy(path)
     end
   end
   existing.womni = bucket
-  return util.atomic_write_json(resolve_write_target(target), existing)
+  return write_hooks(target, existing)
 end
 
 function M.setup_all(opts)
@@ -286,78 +343,98 @@ function M.setup_all(opts)
   return results
 end
 
-local function list_has_womni(list)
+local function inspect_event_list(list, provider, expected_cmd, spec)
+  local has_current = false
+  local has_stale = false
   if type(list) ~= "table" then
-    return false
+    return has_current, has_stale
   end
   for _, entry in ipairs(list) do
-    if is_current_womni_entry(entry) then
-      return true
+    if type(entry) == "table" then
+      if is_any_womni_leaf(entry) then
+        if not spec.grouped and expected_cmd ~= nil and is_current_leaf(entry, provider, expected_cmd) then
+          has_current = true
+        else
+          has_stale = true
+        end
+      end
+      if type(entry.hooks) == "table" then
+        local matcher_ok = (spec.matcher == nil) or (entry.matcher == spec.matcher)
+        for _, leaf in ipairs(entry.hooks) do
+          if is_any_womni_leaf(leaf) then
+            if spec.grouped and matcher_ok and expected_cmd ~= nil and is_current_leaf(leaf, provider, expected_cmd) then
+              has_current = true
+            else
+              has_stale = true
+            end
+          end
+        end
+      end
     end
   end
-  return false
+  return has_current, has_stale
 end
 
-local function has_womni_in_codex(path)
-  local data = util.read_json(path)
-  if type(data) ~= "table" or type(data.hooks) ~= "table" then
-    return false
+function M.provider_status(provider)
+  local key = type(provider) == "string" and provider:lower() or ""
+  local registration = registrations[key]
+  if not registration then
+    return { installed = true, stale = false }
   end
-  for _, ev in ipairs(CODEX_EVENTS) do
-    if not list_has_womni(data.hooks[ev]) then
-      return false
+  local hooks_cfg = config.get().hooks
+  local path = type(hooks_cfg) == "table" and hooks_cfg[key .. "_path"] or nil
+  if type(path) ~= "string" or path == "" then
+    return { path = path, installed = false, stale = false }
+  end
+  if not util.file_exists(path) then
+    return { path = path, installed = false, stale = false }
+  end
+  local data, rerr = util.read_json(path)
+  if not is_json_object(data) then
+    return { path = path, installed = false, stale = false, error = tostring(rerr or "expected JSON object") }
+  end
+  local entries = data[registration.key]
+  if not is_json_object(entries) then
+    return { path = path, installed = false, stale = false }
+  end
+  local status = { path = path, installed = true, stale = false }
+  local event_specs = {}
+  if registration.specs then
+    for _, spec in ipairs(registration.specs) do
+      table.insert(event_specs, spec)
+    end
+  else
+    for _, ev in ipairs(registration.events) do
+      table.insert(event_specs, { event = ev, grouped = registration.grouped, matcher = registration.matcher })
     end
   end
-  return true
-end
-
-local function has_womni_in_copilot(path)
-  local data = util.read_json(path)
-  if type(data) ~= "table" or type(data.hooks) ~= "table" then
-    return false
-  end
-  for _, ev in ipairs(COPILOT_EVENTS) do
-    if not list_has_womni(data.hooks[ev]) then
-      return false
+  for _, spec in ipairs(event_specs) do
+    local expected = reporter_cmd(key, spec.event)
+    local has_current, has_stale = inspect_event_list(entries[spec.event], key, expected, spec)
+    if has_stale then
+      status.stale = true
+      status.installed = false
+    end
+    if not has_current then
+      status.installed = false
     end
   end
-  return true
-end
-
-local function has_womni_in_claude(path)
-  local data = util.read_json(path)
-  if type(data) ~= "table" or type(data.hooks) ~= "table" then
-    return false
-  end
-  for _, ev in ipairs(CLAUDE_EVENTS) do
-    if not list_has_womni(data.hooks[ev]) then
-      return false
+  if status.installed then
+    local ok_rep, rep_err = validate_reporter_executable()
+    if not ok_rep then
+      status.installed = false
+      status.error = rep_err
     end
   end
-  return true
-end
-
-local function has_womni_in_agy(path)
-  local data = util.read_json(path)
-  if type(data) ~= "table" or type(data.womni) ~= "table" then
-    return false
-  end
-  for _, spec in ipairs(AGY_EVENTS) do
-    if not list_has_womni(data.womni[spec.event]) then
-      return false
-    end
-  end
-  return true
+  return status
 end
 
 function M.check_hooks()
-  local h = config.get().hooks
-  return {
-    codex = { path = h.codex_path, installed = has_womni_in_codex(h.codex_path) },
-    copilot = { path = h.copilot_path, installed = has_womni_in_copilot(h.copilot_path) },
-    claude = { path = h.claude_path, installed = has_womni_in_claude(h.claude_path) },
-    agy = { path = h.agy_path, installed = has_womni_in_agy(h.agy_path) },
-  }
+  local status = {}
+  for provider in pairs(registrations) do
+    status[provider] = M.provider_status(provider)
+  end
+  return status
 end
 
 function M.outdated_installed()
@@ -376,17 +453,7 @@ function M.outdated_installed()
 end
 
 function M.is_provider_installed(provider)
-  local h = config.get().hooks
-  if provider == "codex" then
-    return has_womni_in_codex(h.codex_path)
-  elseif provider == "copilot" then
-    return has_womni_in_copilot(h.copilot_path)
-  elseif provider == "claude" then
-    return has_womni_in_claude(h.claude_path)
-  elseif provider == "agy" then
-    return has_womni_in_agy(h.agy_path)
-  end
-  return true
+  return M.provider_status(provider).installed
 end
 
 return M

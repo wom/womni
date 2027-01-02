@@ -393,27 +393,22 @@ function M.open_context(item, opts)
       end },
       { sep = true },
       { key = "c", label = "Start Codex", fn = function()
-        actions.select_space(sp.id)
-        actions.start_provider("codex")
+        actions.start_provider("codex", nil, { space = sp })
       end },
       { key = "p", label = "Start Copilot", fn = function()
-        actions.select_space(sp.id)
-        actions.start_provider("copilot")
+        actions.start_provider("copilot", nil, { space = sp })
       end },
       { key = "C", label = "Resume Copilot...", fn = function()
         actions.resume_copilot_session(sp.id)
       end },
       { key = "l", label = "Start Claude", fn = function()
-        actions.select_space(sp.id)
-        actions.start_provider("claude")
+        actions.start_provider("claude", nil, { space = sp })
       end },
       { key = "a", label = "Start agy", fn = function()
-        actions.select_space(sp.id)
-        actions.start_provider("agy")
+        actions.start_provider("agy", nil, { space = sp })
       end },
       { key = "t", label = "Start Shell", fn = function()
-        actions.select_space(sp.id)
-        actions.start_provider("shell")
+        actions.start_provider("shell", nil, { space = sp })
       end },
     }
     if git.is_git_repo_fast(sp.dir) then
@@ -546,10 +541,7 @@ function M.open_new_session(space_id, opts)
   M.close()
 
   local function start_in_space(provider)
-    if sp and store.state.active_space_id ~= sp.id then
-      actions.select_space(sp.id)
-    end
-    actions.start_provider(provider)
+    actions.start_provider(provider, nil, sp and { space = sp } or nil)
   end
 
   local title = sp and (" New session (" .. util.truncate_display(sp.name, 20) .. ") ") or " New session "
