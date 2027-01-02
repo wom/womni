@@ -140,6 +140,24 @@ require("womni").setup({
 })
 ```
 
+### Custom launch commands
+
+Set `providers.<name>.cmd` to use a wrapper or add fixed arguments. This works for `codex`, `copilot`, `claude`, `agy`, and `shell`. Use one Lua string for the executable and one for each argument.
+
+For example, if you use mise to set up your environment, configure Womni to run `mise exec -- copilot`. The `--` marks the start of the command that mise will run. [mise exec documentation](https://mise.jdx.dev/cli/exec.html)
+
+```lua
+require("womni").setup({
+  providers = {
+    copilot = { cmd = { "mise", "exec", "--", "copilot" } },
+  },
+})
+```
+
+Add the `providers` table to your existing Womni setup options. With `lazy.nvim`, put it inside the plugin's `opts` table.
+
+Start the provider as usual from the sidebar or with `:WomniStart <provider>`. Womni uses the configured command for launch and adds the provider's own resume arguments when reopening a saved agent session. For Copilot, Womni also uses the command to list saved sessions. For example, resuming a saved Copilot session runs `mise exec -- copilot --resume=<id>`. If you use a wrapper, make sure it passes those additional arguments through to the underlying CLI.
+
 <details>
 <summary>Advanced options (paths, polling, custom providers &amp; icons)</summary>
 
